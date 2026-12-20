@@ -83,9 +83,14 @@ jobs:
         run: |
           zip="dist/lumeo-$TAG-windows-x64.zip"
           mv dist/lumeo-windows-x64.zip "$zip"
+          # Release notes come from the annotated tag's message body.
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents:body)' "$TAG" > notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip" --clobber
             gh release edit "$TAG" --draft=false --latest
+          elif grep -q '[^[:space:]]' notes.md; then
+            gh release create "$TAG" "$zip" --title "Lumeo $TAG" --notes-file notes.md --verify-tag
           else
             gh release create "$TAG" "$zip" --title "Lumeo $TAG" --generate-notes --verify-tag
           fi
