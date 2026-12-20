@@ -112,9 +112,15 @@ pub struct UiState {
     pub cursor: CursorIcon,
     hover_id: Option<Id>,
     hover_since: Instant,
+    /// Rect of the widget hot in the previous frame: the topmost one under
+    /// the mouse, since later (higher) widgets overwrite `hot`.
+    hot_rect: Rect,
+    hover_rect: Rect,
     pub tooltip: Option<(String, Rect)>,
     pub anim: HashMap<Id, f32>,
     pub wants_redraw: bool,
+    /// Draw again at this time even without input (tooltip delay).
+    pub wake_at: Option<Instant>,
     pub keyboard_captured: bool,
     pub last_frame: Instant,
     /// A focused text field was drawn this frame.
@@ -135,9 +141,12 @@ impl Default for UiState {
             cursor: CursorIcon::Default,
             hover_id: None,
             hover_since: Instant::now(),
+            hot_rect: Rect::ZERO,
+            hover_rect: Rect::ZERO,
             tooltip: None,
             anim: HashMap::new(),
             wants_redraw: false,
+            wake_at: None,
             keyboard_captured: false,
             last_frame: Instant::now(),
             focus_alive: false,
@@ -203,6 +212,7 @@ impl<'a> Ui<'a> {
         st.cursor = CursorIcon::Default;
         st.tooltip = None;
         st.wants_redraw = false;
+        st.wake_at = None;
         st.keyboard_captured = false;
         // drop focus that belongs to a text field no longer on screen
         if st.focus.is_some() && !st.focus_alive {
@@ -233,6 +243,7 @@ impl<'a> Ui<'a> {
             self.st.hover_id = self.st.hot;
             self.st.hover_since = self.now;
         }
+        self.st.hover_rect = self.st.hot_rect;
         if let Some((text, anchor)) = self.st.tooltip.take() {
             let waited = self.now - self.st.hover_since;
             if waited > Duration::from_millis(550) && self.st.active.is_none() {
@@ -254,7 +265,8 @@ impl<'a> Ui<'a> {
                 self.dl.rect_border(r, self.th.surface, self.sp(6.0), 1.0, self.th.border);
                 self.dl.text_layout(&l, vec2(r.x0 + pad, r.y0 + pad * 0.6), self.th.text);
             } else if self.st.hover_id.is_some() {
-                self.st.wants_redraw = true; // keep ticking until tooltip shows
+                // come back when the tooltip is due instead of drawing every frame
+                self.st.wake_at = Some(self.st.hover_since + Duration::from_millis(560));
             }
         }
         self.st.prev_blockers = std::mem::take(&mut self.st.blockers);
@@ -286,6 +298,19 @@ impl<'a> Ui<'a> {
         self.inp.mouse_inside && r.contains(self.inp.mouse) && !self.is_blocked(self.inp.mouse)
     }
 
+    /// Whether clicks at the mouse position belong to widget `id`. Widgets
+    /// overlap (a list's background under its rows), and a press must go to
+    /// the topmost one, which isn't known until it's drawn. The widget hot in
+    /// the previous frame is that topmost one; if the mouse has left it, fall
+    /// back to the first widget that claims the press.
+    fn owns_click(&self, id: Id) -> bool {
+        match self.st.hover_id {
+            Some(h) if h == id => true,
+            Some(_) if self.st.hover_rect.contains(self.inp.mouse) => false,
+            _ => true,
+        }
+    }
+
     pub fn interact(&mut self, r: Rect, id: Id) -> Response {
         let m = self.inp.mouse;
         let over = self.inp.mouse_inside && r.contains(m) && !self.is_blocked(m);
@@ -293,19 +318,17 @@ impl<'a> Ui<'a> {
         let mut resp = Response { id, rect: r, hovered, ..Default::default() };
         if hovered {
             self.st.hot = Some(id);
-            if self.inp.pressed(Btn::Left) {
+            self.st.hot_rect = r;
+            let owner = self.owns_click(id);
+            if self.inp.pressed(Btn::Left) && owner && self.st.active.is_none() {
                 self.st.active = Some(id);
                 self.st.press_pos = m;
                 resp.pressed = true;
             }
-            if self.inp.pressed(Btn::Right) {
-                resp.right_clicked = true;
-            }
-            if self.inp.pressed(Btn::Middle) {
-                resp.middle_clicked = true;
-            }
-            if self.inp.double_click {
-                resp.double_clicked = true;
+            if owner {
+                resp.right_clicked = self.inp.pressed(Btn::Right);
+                resp.middle_clicked = self.inp.pressed(Btn::Middle);
+                resp.double_clicked = self.inp.double_click;
             }
         }
         if self.st.active == Some(id) {

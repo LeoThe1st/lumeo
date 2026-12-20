@@ -34,7 +34,10 @@ pub fn get_clipboard_image() -> Option<(u32, u32, Vec<u8>)> {
 /// Called at the start of every worker thread.
 pub fn init_worker_thread() {
     #[cfg(windows)]
-    windows::init_com_mta();
+    {
+        windows::init_com_mta();
+        windows::lower_thread_priority();
+    }
 }
 
 #[cfg(windows)]
@@ -213,5 +216,21 @@ pub fn system_dark_mode() -> Option<bool> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// Private memory of this process in bytes: the private working set on
+/// Windows (what Task Manager shows), anonymous resident memory elsewhere.
+pub fn memory_usage() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::memory_usage()
+    }
+    #[cfg(not(windows))]
+    {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = s.lines().find(|l| l.starts_with("RssAnon:"))?;
+        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kb * 1024)
     }
 }

@@ -32,7 +32,7 @@ impl Thumbs {
 
     pub fn begin_frame(&mut self) {
         self.frame += 1;
-        if self.map.len() > 3000 && self.frame % 60 == 0 {
+        if self.map.len() > 400 && self.frame % 60 == 0 {
             let f = self.frame;
             self.map.retain(|_, (s, used)| matches!(s, ThumbState::Pending) || f - *used < 600);
         }

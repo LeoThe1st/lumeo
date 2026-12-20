@@ -40,10 +40,46 @@ pub enum OpenTarget {
     NewWindow,
 }
 
-pub struct GpuCacheEntry {
-    pub key: usize,
-    pub frame: usize,
-    pub image: Arc<crate::gfx::GpuImage>,
+/// Per-second frame statistics, enabled with `LUMEO_PROFILE=1`.
+#[derive(Default)]
+pub struct Profiler {
+    since: Option<Instant>,
+    frames: u32,
+    build: Duration,
+    render: Duration,
+    worst: Duration,
+    why_ui: u32,
+    why_thumbs: u32,
+    why_skip: u32,
+}
+
+impl Profiler {
+    fn record(&mut self, build: Duration, render: Duration, ui: bool, thumbs: bool, skip: bool) {
+        let now = Instant::now();
+        let t0 = *self.since.get_or_insert(now);
+        self.frames += 1;
+        self.build += build;
+        self.render += render;
+        self.worst = self.worst.max(build + render);
+        self.why_ui += ui as u32;
+        self.why_thumbs += thumbs as u32;
+        self.why_skip += skip as u32;
+        if now - t0 >= Duration::from_secs(1) {
+            let n = self.frames.max(1);
+            log::info!(
+                "profile: {} fps, build {:.2} ms, render {:.2} ms, worst {:.2} ms, redraw requested by ui {} / thumbs {} / skipped {}, rss {}",
+                self.frames,
+                self.build.as_secs_f64() * 1000.0 / n as f64,
+                self.render.as_secs_f64() * 1000.0 / n as f64,
+                self.worst.as_secs_f64() * 1000.0,
+                self.why_ui,
+                self.why_thumbs,
+                self.why_skip,
+                crate::platform::memory_usage().map(crate::media::human_size).unwrap_or_default(),
+            );
+            *self = Profiler { since: Some(now), ..Default::default() };
+        }
+    }
 }
 
 pub struct Shared {
@@ -52,8 +88,6 @@ pub struct Shared {
     pub loader: Loader,
     pub thumbs: Thumbs,
     pub theme: Theme,
-    pub mpv_ok: bool,
-    pub mpv_error: String,
 }
 
 pub struct App {
@@ -70,12 +104,12 @@ pub struct App {
     pub config_saved_at: Instant,
     pub export_id: u64,
     pub search_serial: u64,
-    pub gpu_cache: Vec<GpuCacheEntry>,
     pub new_windows: Vec<(Option<Tab>, Vec<PathBuf>)>,
     pub quit: bool,
     pub screenshot: Option<PathBuf>,
     pub schedule: HashMap<WindowId, Option<Instant>>,
     pub pages: HashMap<PathBuf, (Arc<crate::gfx::GpuImage>, Instant)>,
+    pub profiler: Option<Profiler>,
 }
 
 pub fn theme_for(pref: ThemePref, system_dark: Option<bool>) -> Theme {
@@ -111,12 +145,12 @@ impl App {
             config_saved_at: Instant::now(),
             export_id: 0,
             search_serial: 0,
-            gpu_cache: Vec::new(),
             new_windows: Vec::new(),
             quit: false,
             screenshot: std::env::var("LUMEO_SCREENSHOT").ok().map(PathBuf::from),
             schedule: HashMap::new(),
             pages: HashMap::new(),
+            profiler: std::env::var_os("LUMEO_PROFILE").map(|_| Profiler::default()),
         }
     }
 
@@ -169,6 +203,7 @@ impl App {
         let gfx = if first {
             match Renderer::new(window.clone(), el.owned_display_handle()) {
                 Ok((r, g)) => {
+                    let mut loader_up = Some(r.up.clone());
                     let wake = self.wake_pending.clone();
                     let proxy = self.proxy.clone();
                     let waker: crate::media::loader::Waker = Arc::new(move || {
@@ -177,18 +212,16 @@ impl App {
                         }
                     });
                     let theme = theme_for(self.config.theme, window.theme().map(|t| t == winit::window::Theme::Dark));
-                    let (mpv_ok, mpv_error) = match crate::media::mpv::api() {
-                        Ok(_) => (true, String::new()),
-                        Err(e) => (false, e),
-                    };
                     self.sh = Some(Shared {
                         renderer: r,
                         text: TextSystem::new(),
-                        loader: Loader::new(waker),
+                        loader: {
+                            let mut l = Loader::new(waker);
+                            l.uploader = loader_up.take();
+                            l
+                        },
                         thumbs: Thumbs::new(),
                         theme,
-                        mpv_ok,
-                        mpv_error,
                     });
                     g
                 }
@@ -212,6 +245,7 @@ impl App {
             }
         };
         let mut win = Win::new(window.clone(), gfx);
+        win.update_frame_interval();
         win.maximized = window.is_maximized();
         if let Some(t) = tab {
             win.tabs = vec![t];
@@ -371,7 +405,6 @@ impl App {
         let kind = kind_of(&path);
         self.config.add_recent(&path);
         self.mark_config();
-        let mpv_ok = self.sh.as_ref().map(|s| s.mpv_ok).unwrap_or(false);
         let volume = self.config.volume;
         let muted = self.config.muted;
         let autoplay = self.config.autoplay_video;
@@ -405,7 +438,8 @@ impl App {
                 }
             }
             Some(k) if k.is_av() => {
-                if !mpv_ok {
+                // libmpv is loaded on first use, not at startup
+                if !crate::media::mpv::available() {
                     tab.content = Content::Error(t("error.mpv").to_string());
                 } else {
                     let start_paused = !autoplay && k == MediaKind::Video;
@@ -468,10 +502,11 @@ impl App {
     fn prefetch(&mut self, wid: WindowId, idx: usize) {
         let Some(w) = self.windows.get(&wid) else { return };
         let Some(tab) = w.tabs.get(idx) else { return };
+        // next, previous, then the one after next; nearer ones first
         let paths: Vec<PathBuf> =
-            tab.nav.neighbors(2).into_iter().filter(|e| e.kind.is_image()).map(|e| e.path.clone()).collect();
-        for p in paths {
-            self.sh().loader.request_decode(&p, Stage::Quick, PRIO_PREFETCH);
+            tab.nav.neighbors(2).into_iter().take(3).filter(|e| e.kind.is_image()).map(|e| e.path.clone()).collect();
+        for (k, p) in paths.iter().enumerate() {
+            self.sh().loader.request_decode(p, Stage::Quick, PRIO_PREFETCH - k as i64);
         }
     }
 
@@ -744,8 +779,15 @@ impl App {
             self.update_title(wid);
             return;
         }
+        let up = self.sh().loader.uploader.clone();
         self.sh().loader.spawn(PRIO_CURRENT + 100, move || {
-            let result = crate::edit::apply_ops(&base, &ops).map(Arc::new);
+            let result = base.with_pixels().and_then(|b| crate::edit::apply_ops(&b, &ops)).map(|mut d| {
+                // keep the pixels: the next edit starts from them
+                if let (Some(up), 1) = (&up, d.frames.len()) {
+                    d.gpu = Some(Arc::new(up.upload_image(d.width, d.height, &d.frames[0].rgba, true)));
+                }
+                Arc::new(d)
+            });
             Some(Msg::EditDone { tab: tab_id, serial, result })
         });
         if let Some(w) = self.windows.get_mut(&wid) {
@@ -872,25 +914,13 @@ impl App {
                 }
                 if img.gpu.is_none() || img.gpu_frame != img.frame {
                     let f = img.frame.min(nframes - 1);
-                    let key = Arc::as_ptr(&img.display) as usize;
-                    if let Some(e) = self.gpu_cache.iter().find(|e| e.key == key && e.frame == f) {
-                        img.gpu = Some(clone_gpu(&e.image));
-                    } else {
-                        let d = &img.display;
-                        let gi = sh.renderer.upload_image(d.width, d.height, &d.frames[f].rgba, true);
-                        if nframes == 1 {
-                            let arc = Arc::new(gi);
-                            img.gpu = Some(clone_gpu(&arc));
-                            self.gpu_cache.push(GpuCacheEntry { key, frame: f, image: arc });
-                            let mut total: u64 = self.gpu_cache.iter().map(|e| e.image.bytes()).sum();
-                            while (total > 900_000_000 || self.gpu_cache.len() > 6) && self.gpu_cache.len() > 1 {
-                                let e = self.gpu_cache.remove(0);
-                                total -= e.image.bytes();
-                            }
-                        } else {
-                            img.gpu = Some(gi);
-                        }
-                    }
+                    let d = &img.display;
+                    img.gpu = match &d.gpu {
+                        // uploaded by the loader or the edit worker
+                        Some(g) if nframes == 1 => Some(clone_gpu(g)),
+                        _ if d.has_pixels() => Some(sh.renderer.upload_image(d.width, d.height, &d.frames[f].rgba, true)),
+                        _ => None,
+                    };
                     img.gpu_frame = f;
                 }
                 if is_raw && img.source.preview && !tab.raw_full_requested {
@@ -945,14 +975,29 @@ impl App {
             sh.thumbs.begin_frame();
             sh.thumbs.upload(&sh.renderer)
         };
+        let t_build = Instant::now();
         let next_wake = self.sync_content(wid);
         let (dl, actions, clear) = crate::view::build_frame(self, wid);
+        let ui_wake = self.windows.get(&wid).and_then(|w| w.ui.wake_at);
+        let next_wake = match (next_wake, ui_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let t_render = Instant::now();
         let sh = self.sh.as_mut().unwrap();
         let Some(w) = self.windows.get_mut(&wid) else { return };
-        let ok = sh.renderer.render(&mut w.gfx, &w.window, &dl, &mut sh.text, clear);
+        let status = sh.renderer.render(&mut w.gfx, &w.window, &dl, &mut sh.text, clear);
+        let ok = status == crate::gfx::FrameStatus::Presented;
+        w.hidden = status == crate::gfx::FrameStatus::Hidden;
+        w.last_frame_at = Instant::now();
+        w.frame_now = false;
         w.input.end_frame();
         w.dirty = false;
-        let wants = w.ui.wants_redraw || more_thumbs || !ok;
+        let wants = !w.hidden && (w.ui.wants_redraw || more_thumbs || !ok);
+        if let Some(p) = self.profiler.as_mut() {
+            let now = Instant::now();
+            p.record(t_render - t_build, now - t_render, w.ui.wants_redraw, more_thumbs, !ok);
+        }
         if w.cursor != w.ui.cursor {
             w.cursor = w.ui.cursor;
             w.window.set_cursor(w.cursor);
@@ -1052,6 +1097,19 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::RedrawRequested => {
+                let w = &self.windows[&wid];
+                let size = w.window.inner_size();
+                if size.width == 0 || size.height == 0 {
+                    return; // minimised
+                }
+                // Pace frames to the display: input can arrive far faster than
+                // it can be shown, and presenting doesn't wait for vsync.
+                let due = w.last_frame_at + w.frame_interval;
+                if !w.frame_now && Instant::now() < due {
+                    let t = self.schedule.get(&wid).copied().flatten().map_or(due, |t| t.min(due));
+                    self.schedule.insert(wid, Some(t));
+                    return;
+                }
                 self.redraw(wid);
                 self.process_pending(el);
                 return;
@@ -1061,11 +1119,27 @@ impl ApplicationHandler<UserEvent> for App {
                     let w = self.windows.get_mut(&wid).unwrap();
                     sh.renderer.resize(&mut w.gfx, size.width, size.height);
                     w.maximized = w.window.is_maximized();
+                    // live resize happens inside a modal loop on Windows:
+                    // draw each new size right away
+                    w.frame_now = true;
+                    w.update_frame_interval();
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => {}
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.windows.get_mut(&wid).unwrap().update_frame_interval();
+            }
+            WindowEvent::Occluded(occluded) => {
+                let w = self.windows.get_mut(&wid).unwrap();
+                w.hidden = occluded;
+                if occluded {
+                    return;
+                }
+            }
             WindowEvent::Focused(f) => {
                 let w = self.windows.get_mut(&wid).unwrap();
+                if f {
+                    w.update_frame_interval();
+                }
                 w.input.focused = f;
                 if f {
                     self.last_active = Some(wid);

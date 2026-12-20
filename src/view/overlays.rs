@@ -58,8 +58,6 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
     ui.layer = LAYER_MODAL;
     ui.block(area);
     ui.dl.rect(area, th.canvas, 0.0);
-    let resp_bg = ui.interact(area, id("gal.bg"));
-    let _ = resp_bg;
     // sidebar
     let (side, main) = area.split_left(ui.sp(230.0).min(area.w() * 0.35));
     ui.dl.rect(side, th.chrome, 0.0);
@@ -163,9 +161,52 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
     let n = subs.len() + items.len();
     let rows = n.div_ceil(cols);
     let content_h = rows as f32 * (ch + gap) + gpad * 2.0;
-    let resp = ui.interact(grid_r, id("gal.grid"));
-    if resp.hovered && ui.inp.wheel.y != 0.0 {
+    if ui.mouse_over(grid_r) && ui.inp.wheel.y != 0.0 {
         g.scroll -= ui.inp.wheel.y * if ui.inp.wheel_precise { ui.sp(40.0) } else { ch * 0.6 };
+    }
+    // keyboard: arrows move the selection, Enter opens it
+    let path_at = |i: usize| -> &PathBuf { if i < subs.len() { &subs[i] } else { &items[i - subs.len()] } };
+    let mut sel_idx = g.selected.as_ref().and_then(|s| (0..n).find(|&i| path_at(i) == s));
+    let mut step: i64 = 0;
+    let mut enter = fr.submitted;
+    if fr.down {
+        step = cols as i64;
+    }
+    if fr.up {
+        step = -(cols as i64);
+    }
+    // the search field reports Up/Down/Enter only while it has focus
+    let field_focused = ui.st.focus == Some(id("gal.query"));
+    for k in &ui.inp.keys {
+        use winit::keyboard::NamedKey as K;
+        match k.named {
+            Some(K::ArrowRight) if g.query.is_empty() || !field_focused => step = 1,
+            Some(K::ArrowLeft) if g.query.is_empty() || !field_focused => step = -1,
+            Some(K::ArrowDown) if !field_focused => step = cols as i64,
+            Some(K::ArrowUp) if !field_focused => step = -(cols as i64),
+            Some(K::Enter) if !field_focused => enter = true,
+            _ => {}
+        }
+    }
+    let mut reveal = false;
+    if step != 0 && n > 0 {
+        let next = match sel_idx {
+            Some(i) => (i as i64 + step).clamp(0, n as i64 - 1) as usize,
+            None => 0,
+        };
+        sel_idx = Some(next);
+        g.selected = Some(path_at(next).clone());
+        reveal = true;
+    }
+    if reveal {
+        if let Some(i) = sel_idx {
+            let top = gpad + (i / cols) as f32 * (ch + gap);
+            if top < g.scroll + gpad {
+                g.scroll = top - gpad;
+            } else if top + ch > g.scroll + grid_r.h() - gpad {
+                g.scroll = top + ch - grid_r.h() + gpad;
+            }
+        }
     }
     g.scroll = g.scroll.clamp(0.0, (content_h - grid_r.h()).max(0.0));
     ui.dl.push_clip(grid_r);
@@ -180,8 +221,14 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
             }
             let cr = Rect::from_xywh(grid_r.x0 + gpad + c as f32 * (cw + gap), grid_r.y0 + gpad + rix as f32 * (ch + gap) - g.scroll, cw, ch);
             let resp = ui.interact(cr.intersect(&grid_r), id(("gal.item", i)));
-            if resp.hovered {
+            let selected = sel_idx == Some(i);
+            if selected {
+                ui.dl.rect_border(cr.expand(ui.sp(4.0)), th.accent.alpha(0.16), ui.sp(8.0), ui.sp(2.0), th.accent);
+            } else if resp.hovered {
                 ui.dl.rect(cr.expand(ui.sp(4.0)), th.hover, ui.sp(8.0));
+            }
+            if resp.pressed || resp.right_clicked {
+                g.selected = Some(path_at(i).clone());
             }
             let img_r = Rect::new(cr.x0, cr.y0, cr.x1, cr.y1 - ui.sp(26.0));
             let name_r = Rect::new(cr.x0 + ui.sp(2.0), img_r.y1, cr.x1 - ui.sp(2.0), cr.y1);
@@ -191,7 +238,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
                 let s = img_r.h() * 0.4;
                 ui.icon(Rect::from_center(img_r.center(), s, s), Icon::Folder, th.accent);
                 ui.text_in(name_r, &crate::media::folder::file_name(p), ui.font(12.5), th.text, Align::Center);
-                if resp.clicked {
+                if resp.double_clicked {
                     nav_to = Some(Some(p.clone()));
                 }
             } else {
@@ -218,9 +265,9 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
                     ui.icon(Rect::from_center(br.center(), s * 0.8, s * 0.8), kind_icon(k), Color::WHITE);
                 }
                 let name = crate::media::folder::file_name(p);
-                ui.text_in(name_r, &name, ui.font(12.0), th.text, Align::Center);
+                ui.text_in(name_r, &name, ui.font(12.0), if selected { th.accent } else { th.text }, Align::Center);
                 ui.tooltip(&resp, &p.to_string_lossy());
-                if resp.clicked {
+                if resp.double_clicked {
                     open = Some((p.clone(), ui.inp.ctrl()));
                 }
                 if resp.middle_clicked {
@@ -237,8 +284,14 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
     }
     ui.dl.pop_clip();
     g.scroll = ui.vscrollbar(grid_r.shrink2(ui.sp(2.0), ui.sp(4.0)), id("gal.sb"), g.scroll, content_h);
-    if fr.submitted && !items.is_empty() {
-        open = Some((items[0].clone(), ui.inp.ctrl()));
+    if enter {
+        // Enter: the selection, else the first match
+        match sel_idx {
+            Some(i) if i < subs.len() => nav_to = Some(Some(subs[i].clone())),
+            Some(i) => open = Some((items[i - subs.len()].clone(), ui.inp.ctrl())),
+            None if !items.is_empty() => open = Some((items[0].clone(), ui.inp.ctrl())),
+            None => {}
+        }
     }
 
     if let Some(target) = nav_to {
@@ -354,7 +407,10 @@ fn settings(ui: &mut Ui, cx: &mut Cx, area: Rect, scroll: &mut f32) -> bool {
     changed |= ui.toggle(full(y), id("set.loop"), &mut c.loop_video, t("settings.loop"));
     y += rh;
     label(ui, y, t("settings.mpv"));
-    let (txt, col) = if cx.mpv_ok { (t("settings.mpv.ok").to_string(), th.text_dim) } else { (format!("{} — {}", t("settings.mpv.missing"), cx.mpv_error), th.danger) };
+    let (txt, col) = match crate::media::mpv::api() {
+        Ok(_) => (t("settings.mpv.ok").to_string(), th.text_dim),
+        Err(e) => (format!("{} — {}", t("settings.mpv.missing"), e), th.danger),
+    };
     let l = ui.layout(&txt, ui.font(12.0).wrap(ctl_w));
     ui.dl.text_layout(&l, vec2(ctl_x, y + (rh - l.h.min(rh)) / 2.0), col);
     y += rh.max(l.h + ui.sp(8.0));

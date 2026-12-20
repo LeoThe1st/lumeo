@@ -1,7 +1,6 @@
 //! GPU textures. Large images are split into tiles that fit the device's maximum
 //! texture size; every tile gets a full mip chain for smooth downscaling.
 
-use super::Renderer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,7 +47,22 @@ fn mip_count(w: u32, h: u32) -> u32 {
     32 - w.max(h).max(1).leading_zeros()
 }
 
-impl Renderer {
+/// Everything needed to create and fill textures. Cheap to clone and usable
+/// from worker threads, so large images are uploaded off the UI thread.
+#[derive(Clone)]
+pub struct Uploader {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub max_texture: u32,
+    pub(crate) texture_bgl: wgpu::BindGroupLayout,
+    pub(crate) mip_bgl: wgpu::BindGroupLayout,
+    pub(crate) mip_pipeline: wgpu::RenderPipeline,
+    pub(crate) sampler_linear: wgpu::Sampler,
+    pub(crate) sampler_nearest: wgpu::Sampler,
+    pub(crate) sampler_mip: wgpu::Sampler,
+}
+
+impl Uploader {
     pub fn create_texture(&self, w: u32, h: u32, mips: bool, label: &str) -> Arc<GpuTexture> {
         let mip_level_count = if mips { mip_count(w, h) } else { 1 };
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;

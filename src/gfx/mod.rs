@@ -6,8 +6,9 @@ pub mod text;
 pub mod texture;
 
 pub use draw::{Adjust, DrawList};
+
 pub use text::{TextLayout, TextStyle, TextSystem};
-pub use texture::{GpuImage, GpuTexture};
+pub use texture::{GpuImage, GpuTexture, Uploader};
 
 use crate::geom::{Color, Rect};
 use draw::{Cmd, ShapeInstance};
@@ -42,21 +43,25 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub format: wgpu::TextureFormat,
-    pub max_texture: u32,
     shape_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
-    pub(crate) mip_pipeline: wgpu::RenderPipeline,
     globals_bgl: wgpu::BindGroupLayout,
     image_bgl: wgpu::BindGroupLayout,
-    pub(crate) texture_bgl: wgpu::BindGroupLayout,
-    pub(crate) mip_bgl: wgpu::BindGroupLayout,
-    pub(crate) sampler_linear: wgpu::Sampler,
-    pub(crate) sampler_nearest: wgpu::Sampler,
-    pub(crate) sampler_mip: wgpu::Sampler,
+    /// Texture creation and upload, shared with the background loader.
+    pub up: Uploader,
     image_stride: u64,
     glyph_cache: glyphon::Cache,
     atlas: glyphon::TextAtlas,
     pub adapter_name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameStatus {
+    Presented,
+    /// Nothing shown; try again on the next frame.
+    Retry,
+    /// The window can't be drawn now (minimised, occluded): wait for an event.
+    Hidden,
 }
 
 pub struct WindowGfx {
@@ -80,26 +85,54 @@ fn premul_blend() -> Option<wgpu::BlendState> {
 impl Renderer {
     /// Create the device using the first window's surface for adapter selection.
     pub fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> anyhow_lite::Result<(Renderer, WindowGfx)> {
-        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display));
-        if std::env::var("WGPU_BACKEND").is_err() {
-            #[cfg(windows)]
-            {
-                desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+        // The GPU Windows assigns to the app (the one driving the display, or
+        // the per-app choice in Settings > Graphics) unless LUMEO_GPU says
+        // otherwise. Forcing the discrete GPU on hybrid laptops costs memory
+        // and power, and copying frames between adapters makes moving the
+        // window stutter.
+        let power_preference = match std::env::var("LUMEO_GPU").as_deref() {
+            Ok("high") => wgpu::PowerPreference::HighPerformance,
+            Ok("low") => wgpu::PowerPreference::LowPower,
+            _ => wgpu::PowerPreference::None,
+        };
+        // One backend at a time: initialising Vulkan next to DX12 loads a
+        // second driver stack for nothing.
+        let attempts: Vec<Option<wgpu::Backends>> = if std::env::var("WGPU_BACKEND").is_ok() {
+            vec![None]
+        } else if cfg!(windows) {
+            vec![Some(wgpu::Backends::DX12), Some(wgpu::Backends::VULKAN | wgpu::Backends::GL)]
+        } else {
+            vec![Some(wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL)]
+        };
+        let mut found = None;
+        let mut last_err = String::from("no GPU adapter");
+        for backends in attempts {
+            let mut desc = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display.clone()));
+            if let Some(b) = backends {
+                desc.backends = b;
             }
-            #[cfg(not(windows))]
-            {
-                desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL;
+            let instance = wgpu::Instance::new(desc);
+            let surface = match instance.create_surface(window.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = format!("surface: {e}");
+                    continue;
+                }
+            };
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference,
+                force_fallback_adapter: false,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })) {
+                Ok(adapter) => {
+                    found = Some((instance, surface, adapter));
+                    break;
+                }
+                Err(e) => last_err = format!("no GPU adapter: {e}"),
             }
         }
-        let instance = wgpu::Instance::new(desc);
-        let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let (instance, surface, adapter) = found.ok_or(last_err)?;
         let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
         log::info!("adapter: {adapter_name}");
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
@@ -107,6 +140,8 @@ impl Renderer {
             label: Some("lumeo"),
             required_features: wgpu::Features::empty(),
             required_limits: limits.clone(),
+            // smaller allocator blocks: less memory committed up front
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| format!("device: {e}"))?;
@@ -319,20 +354,24 @@ impl Renderer {
         let mut r = Renderer {
             instance,
             adapter,
-            device,
-            queue,
+            device: device.clone(),
+            queue: queue.clone(),
             format,
-            max_texture,
             shape_pipeline,
             image_pipeline,
-            mip_pipeline,
             globals_bgl,
             image_bgl,
-            texture_bgl,
-            mip_bgl,
-            sampler_linear,
-            sampler_nearest,
-            sampler_mip,
+            up: Uploader {
+                device: device.clone(),
+                queue: queue.clone(),
+                max_texture,
+                texture_bgl,
+                mip_bgl,
+                mip_pipeline,
+                sampler_linear,
+                sampler_nearest,
+                sampler_mip,
+            },
             image_stride,
             glyph_cache,
             atlas,
@@ -350,8 +389,11 @@ impl Renderer {
     fn make_window_gfx(&mut self, window: Arc<Window>, surface: wgpu::Surface<'static>) -> WindowGfx {
         let size = window.inner_size();
         let caps = surface.get_capabilities(&self.adapter);
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) && cfg!(windows) {
-            wgpu::PresentMode::Fifo
+        // Frames are drawn on demand and paced by the app (see App::redraw),
+        // so present without waiting for vsync where possible: a UI thread
+        // blocked in present makes window moves, resizes and input lag.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
         } else {
             wgpu::PresentMode::Fifo
         };
@@ -440,27 +482,29 @@ impl Renderer {
     }
 
     /// Render one frame. Returns false if the frame was skipped.
-    pub fn render(&mut self, wg: &mut WindowGfx, window: &Arc<Window>, dl: &DrawList, text: &mut TextSystem, clear: Color) -> bool {
+    pub fn render(&mut self, wg: &mut WindowGfx, window: &Arc<Window>, dl: &DrawList, text: &mut TextSystem, clear: Color) -> FrameStatus {
         let frame = match wg.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
                 drop(f);
                 wg.surface.configure(&self.device, &wg.config);
-                return false;
+                return FrameStatus::Retry;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return false,
+            wgpu::CurrentSurfaceTexture::Timeout => return FrameStatus::Retry,
+            // minimised or covered: wait for the window to come back
+            wgpu::CurrentSurfaceTexture::Occluded => return FrameStatus::Hidden,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 wg.surface.configure(&self.device, &wg.config);
-                return false;
+                return FrameStatus::Retry;
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 if let Ok(s) = self.instance.create_surface(window.clone()) {
                     wg.surface = s;
                     wg.surface.configure(&self.device, &wg.config);
                 }
-                return false;
+                return FrameStatus::Retry;
             }
-            wgpu::CurrentSurfaceTexture::Validation => return false,
+            wgpu::CurrentSurfaceTexture::Validation => return FrameStatus::Hidden,
         };
         let (sw, sh) = (wg.config.width, wg.config.height);
         self.queue.write_buffer(
@@ -649,7 +693,14 @@ impl Renderer {
         window.pre_present_notify();
         self.queue.present(frame);
         self.atlas.trim();
-        true
+        FrameStatus::Presented
+    }
+}
+
+impl std::ops::Deref for Renderer {
+    type Target = Uploader;
+    fn deref(&self) -> &Uploader {
+        &self.up
     }
 }
 

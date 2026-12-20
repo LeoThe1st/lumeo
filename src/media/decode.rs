@@ -3,7 +3,7 @@
 use super::{MediaKind, ext_of, kind_of};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader};
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub struct Frame {
@@ -29,11 +29,52 @@ pub struct Decoded {
     pub info: ImageInfo,
     /// True for a RAW file's embedded preview (a full develop may follow).
     pub preview: bool,
+    /// Texture uploaded by the background loader.
+    pub gpu: Option<Arc<crate::gfx::GpuImage>>,
+    /// Set when the pixels were released after upload: decoding this file at
+    /// this stage again gives them back (see [`Decoded::with_pixels`]).
+    pub reload: Option<(PathBuf, Stage)>,
 }
 
 impl Decoded {
+    pub fn new(width: u32, height: u32, frames: Vec<Frame>, info: ImageInfo, preview: bool) -> Decoded {
+        Decoded { width, height, frames, info, preview, gpu: None, reload: None }
+    }
+    /// Bytes of pixel data held in RAM.
     pub fn bytes(&self) -> u64 {
         self.frames.iter().map(|f| f.rgba.len() as u64).sum()
+    }
+    /// Bytes of texture memory held on the GPU.
+    pub fn gpu_bytes(&self) -> u64 {
+        self.gpu.as_ref().map_or(0, |g| g.bytes())
+    }
+    pub fn has_pixels(&self) -> bool {
+        !self.frames.is_empty() && self.frames.iter().all(|f| !f.rgba.is_empty())
+    }
+    /// Upload a still image to the GPU and drop its pixels from RAM; they are
+    /// decoded again only when an edit, save or copy needs them.
+    pub fn upload_and_release(&mut self, up: &crate::gfx::Uploader, path: &Path, stage: Stage) {
+        if self.frames.len() != 1 || !self.has_pixels() {
+            return;
+        }
+        let g = up.upload_image(self.width, self.height, &self.frames[0].rgba, true);
+        self.gpu = Some(Arc::new(g));
+        self.frames[0].rgba = Arc::new(Vec::new());
+        self.reload = Some((path.to_path_buf(), stage));
+    }
+    /// This image with its pixels in RAM, decoding the file again if they
+    /// were released. Slow for large files: call it from a worker thread.
+    pub fn with_pixels(self: &Arc<Self>) -> Result<Arc<Decoded>, String> {
+        if self.has_pixels() {
+            return Ok(self.clone());
+        }
+        let Some((path, stage)) = &self.reload else { return Err("image data is not available".into()) };
+        let mut d = decode(path, *stage)?;
+        if (d.width, d.height) != (self.width, self.height) {
+            return Err("the file changed on disk".into());
+        }
+        d.gpu = self.gpu.clone();
+        Ok(Arc::new(d))
     }
     pub fn is_animated(&self) -> bool {
         self.frames.len() > 1
@@ -41,7 +82,7 @@ impl Decoded {
     pub fn from_dynamic(img: DynamicImage, info: ImageInfo, preview: bool) -> Decoded {
         let rgba = img.into_rgba8();
         let (w, h) = rgba.dimensions();
-        Decoded { width: w, height: h, frames: vec![Frame { rgba: Arc::new(rgba.into_raw()), delay_ms: 0 }], info, preview }
+        Decoded::new(w, h, vec![Frame { rgba: Arc::new(rgba.into_raw()), delay_ms: 0 }], info, preview)
     }
     pub fn first(&self) -> &Arc<Vec<u8>> {
         &self.frames[0].rgba
@@ -170,7 +211,7 @@ fn collect_frames(frames: image::Frames, info: ImageInfo) -> Result<Decoded, Str
     if out.is_empty() {
         return Err("no frames".into());
     }
-    Ok(Decoded { width: w, height: h, frames: out, info, preview: false })
+    Ok(Decoded::new(w, h, out, info, false))
 }
 
 fn decode_jxl(path: &Path) -> Result<Decoded, String> {
@@ -206,7 +247,7 @@ fn decode_jxl(path: &Path) -> Result<Decoded, String> {
         }
     }
     info.bit_depth = "8 bit".into();
-    Ok(Decoded { width: w, height: h, frames, info, preview: false })
+    Ok(Decoded::new(w, h, frames, info, false))
 }
 
 pub fn expand_to_rgba(buf: &[u8], ch: usize) -> Vec<u8> {

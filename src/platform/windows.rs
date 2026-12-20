@@ -29,6 +29,15 @@ pub fn init_com_mta() {
     }
 }
 
+/// Background work (decoding, thumbnails, folder scans) must never take CPU
+/// time from the UI thread or the rest of the desktop.
+pub fn lower_thread_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 pub fn str_cmp_logical(a: &str, b: &str) -> std::cmp::Ordering {
     let (ha, hb) = (HSTRING::from(a), HSTRING::from(b));
     let r = unsafe { StrCmpLogicalW(&ha, &hb) };
@@ -143,7 +152,7 @@ pub fn wic_decode(path: &Path) -> Result<Decoded, String> {
         }
         let rgba = dynimg.into_rgba8();
         let (w2, h2) = rgba.dimensions();
-        Ok(Decoded { width: w2, height: h2, frames: vec![Frame { rgba: Arc::new(rgba.into_raw()), delay_ms: 0 }], info, preview: false })
+        Ok(Decoded::new(w2, h2, vec![Frame { rgba: Arc::new(rgba.into_raw()), delay_ms: 0 }], info, false))
     }
 }
 
@@ -393,3 +402,13 @@ pub fn apps_use_dark_theme() -> Option<bool> {
 
 #[allow(dead_code)]
 fn _unused(_: PWSTR) {}
+
+pub fn memory_usage() -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut c = PROCESS_MEMORY_COUNTERS_EX2 { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+        GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb).ok()?;
+        Some(c.PrivateWorkingSetSize as u64)
+    }
+}

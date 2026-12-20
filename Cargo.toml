@@ -1,6 +1,6 @@
 [package]
 name = "lumeo"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "A fast, minimal media viewer for images (incl. camera RAW), video and audio"
@@ -44,6 +44,7 @@ windows = { version = "0.101", features = [
     "Win32_Security",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",

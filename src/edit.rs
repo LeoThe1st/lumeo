@@ -344,7 +344,7 @@ pub fn apply_ops(src: &Decoded, ops: &[EditOp]) -> Result<Decoded, String> {
         h = img.height();
         frames.push(Frame { rgba: Arc::new(img.into_raw()), delay_ms: f.delay_ms });
     }
-    Ok(Decoded { width: w, height: h, frames, info: src.info.clone(), preview: false })
+    Ok(Decoded::new(w, h, frames, src.info.clone(), false))
 }
 
 /// Size after applying geometric ops, without touching pixels.
@@ -437,11 +437,12 @@ pub struct SaveJob {
     pub path: PathBuf,
 }
 
-pub fn save_image(job: SaveJob) -> Result<(), String> {
+pub fn save_image(mut job: SaveJob) -> Result<(), String> {
     let ext = crate::media::ext_of(&job.path);
     if !can_write(&ext) {
         return Err(format!("can't write .{ext} files"));
     }
+    job.image = job.image.with_pixels()?;
     let lut = if curve_is_identity(&job.curve) { None } else { Some(curve_lut(&job.curve)) };
     let needs_adjust = !job.adjust.is_identity() || lut.is_some();
     let (w, h) = (job.image.width, job.image.height);

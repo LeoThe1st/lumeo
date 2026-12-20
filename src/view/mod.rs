@@ -35,8 +35,6 @@ pub struct Cx<'a> {
     pub loader: &'a mut Loader,
     pub renderer: &'a Renderer,
     pub pages: &'a mut HashMap<PathBuf, (Arc<GpuImage>, Instant)>,
-    pub mpv_ok: bool,
-    pub mpv_error: &'a str,
     pub actions: Vec<Action>,
     pub wid: WindowId,
     pub window_count: usize,
@@ -64,7 +62,7 @@ pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Colo
     let window_count = app.windows.len();
     let App { sh, windows, config, keymap, pages, .. } = app;
     let sh = sh.as_mut().unwrap();
-    let crate::app::Shared { renderer, text, loader, thumbs, theme, mpv_ok, mpv_error } = sh;
+    let crate::app::Shared { renderer, text, loader, thumbs, theme } = sh;
     let w = windows.get_mut(&wid).unwrap();
     let input = std::mem::take(&mut w.input);
     let mut st = std::mem::take(&mut w.ui);
@@ -80,8 +78,6 @@ pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Colo
         loader,
         renderer,
         pages,
-        mpv_ok: *mpv_ok,
-        mpv_error: mpv_error.as_str(),
         actions: Vec::new(),
         wid,
         window_count,
@@ -93,7 +89,14 @@ pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Colo
         ui.end();
     }
     if cx.config_changed {
-        cx.actions.push(Action::run(|app, _| app.mark_config()));
+        // language, theme and similar settings change every window: draw
+        // them again so nothing stays half updated
+        cx.actions.push(Action::run(|app, _| {
+            app.mark_config();
+            for w in app.windows.values_mut() {
+                w.request_redraw();
+            }
+        }));
     }
     w.input = input;
     w.ui = st;

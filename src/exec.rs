@@ -7,6 +7,7 @@ use crate::edit::{EditMode, EditOp};
 use crate::geom::{Rect, vec2};
 use crate::i18n::{t, tf};
 use crate::media::folder::{SortKey, SortMode};
+use crate::media::loader::{Msg, PRIO_CURRENT};
 use crate::media::{MediaKind, kind_of};
 use crate::tab::{Content, ImageContent, Tab};
 use crate::window::{
@@ -46,7 +47,22 @@ pub fn open_palette(app: &mut App, wid: WindowId, mode: PaletteMode) {
 pub fn open_gallery(app: &mut App, wid: WindowId, folder: Option<PathBuf>) {
     let Some(_w) = app.windows.get_mut(&wid) else { return };
     let key = format!("{:?}{}", folder, Instant::now().elapsed().as_nanos());
-    let mut g = GalleryState { folder: folder.clone(), query: String::new(), scroll: 0.0, items: Vec::new(), subfolders: Vec::new(), loading: true, key: key.clone() };
+    // start on the file being viewed when it is in the listed folder
+    let current = app.windows.get(&wid).and_then(|w| w.tab().path.clone());
+    let selected = match &folder {
+        Some(dir) => current.filter(|p| p.parent() == Some(dir.as_path())),
+        None => current,
+    };
+    let mut g = GalleryState {
+        folder: folder.clone(),
+        query: String::new(),
+        scroll: 0.0,
+        items: Vec::new(),
+        subfolders: Vec::new(),
+        loading: true,
+        key: key.clone(),
+        selected,
+    };
     match &folder {
         None => {
             g.items = app.config.recent.iter().map(|r| r.path.clone()).filter(|p| p.exists()).collect();
@@ -192,35 +208,43 @@ fn copy_image(app: &mut App, wid: WindowId) {
     let Some(w) = app.windows.get_mut(&wid) else { return };
     let tab = w.tab();
     if let Some(img) = tab.image() {
-        let d = &img.display;
+        // Pixels may have to be decoded again: do the work off the UI thread.
+        let d = img.display.clone();
+        let frame = img.frame.min(d.frames.len().saturating_sub(1));
         let (adj, curve) = tab.edit.adjust();
-        let mut rgba = d.frames[img.frame.min(d.frames.len() - 1)].rgba.as_ref().clone();
-        let (mut w0, mut h0) = (d.width, d.height);
-        if let Some(sel) = tab.edit.selection {
-            let x0 = sel.x0.max(0.0) as u32;
-            let y0 = sel.y0.max(0.0) as u32;
-            let x1 = (sel.x1 as u32).min(d.width);
-            let y1 = (sel.y1 as u32).min(d.height);
-            if x1 > x0 && y1 > y0 {
-                let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
-                for y in y0..y1 {
-                    let s = ((y * d.width + x0) * 4) as usize;
-                    out.extend_from_slice(&rgba[s..s + ((x1 - x0) * 4) as usize]);
+        let sel = tab.edit.selection;
+        app.sh().loader.spawn(PRIO_CURRENT, move || {
+            let result = d.with_pixels().and_then(|d| {
+                let mut rgba = d.frames[frame].rgba.as_ref().clone();
+                let (mut w0, mut h0) = (d.width, d.height);
+                if let Some(sel) = sel {
+                    let x0 = sel.x0.max(0.0) as u32;
+                    let y0 = sel.y0.max(0.0) as u32;
+                    let x1 = (sel.x1 as u32).min(d.width);
+                    let y1 = (sel.y1 as u32).min(d.height);
+                    if x1 > x0 && y1 > y0 {
+                        let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+                        for y in y0..y1 {
+                            let s = ((y * d.width + x0) * 4) as usize;
+                            out.extend_from_slice(&rgba[s..s + ((x1 - x0) * 4) as usize]);
+                        }
+                        rgba = out;
+                        w0 = x1 - x0;
+                        h0 = y1 - y0;
+                    }
                 }
-                rgba = out;
-                w0 = x1 - x0;
-                h0 = y1 - y0;
-            }
-        }
-        if !adj.is_identity() || !crate::edit::curve_is_identity(&curve) {
-            let lut = crate::edit::curve_lut(&curve);
-            let lut = if crate::edit::curve_is_identity(&curve) { None } else { Some(&lut) };
-            crate::edit::apply_adjust(&mut rgba, &adj, lut);
-        }
-        match crate::platform::set_clipboard_image(w0, h0, &rgba) {
-            Ok(()) => w.toast(t("toast.copied"), false),
-            Err(e) => w.toast(e, true),
-        }
+                if !adj.is_identity() || !crate::edit::curve_is_identity(&curve) {
+                    let lut = crate::edit::curve_lut(&curve);
+                    let lut = if crate::edit::curve_is_identity(&curve) { None } else { Some(&lut) };
+                    crate::edit::apply_adjust(&mut rgba, &adj, lut);
+                }
+                crate::platform::set_clipboard_image(w0, h0, &rgba)
+            });
+            Some(match result {
+                Ok(()) => Msg::Toast { text: t("toast.copied").to_string(), error: false },
+                Err(e) => Msg::Toast { text: e, error: true },
+            })
+        });
     } else if let Some(p) = tab.path.clone() {
         match crate::platform::copy_files(&[p]) {
             Ok(()) => w.toast(t("toast.copied"), false),
@@ -236,13 +260,13 @@ fn paste(app: &mut App, wid: WindowId) {
         return;
     }
     if let Some((w0, h0, rgba)) = crate::platform::get_clipboard_image() {
-        let d = crate::media::decode::Decoded {
-            width: w0,
-            height: h0,
-            frames: vec![crate::media::decode::Frame { rgba: Arc::new(rgba), delay_ms: 0 }],
-            info: crate::media::decode::ImageInfo { format: "Clipboard".into(), bit_depth: "8".into(), ..Default::default() },
-            preview: false,
-        };
+        let d = crate::media::decode::Decoded::new(
+            w0,
+            h0,
+            vec![crate::media::decode::Frame { rgba: Arc::new(rgba), delay_ms: 0 }],
+            crate::media::decode::ImageInfo { format: "Clipboard".into(), bit_depth: "8".into(), ..Default::default() },
+            false,
+        );
         let w = app.windows.get_mut(&wid).unwrap();
         let mut tab = Tab::new();
         tab.kind = Some(MediaKind::Image);

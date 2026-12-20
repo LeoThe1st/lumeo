@@ -84,6 +84,14 @@ cargo build --release
 Для видео и аудио положите `libmpv-2.dll` рядом с `lumeo.exe` (например, из сборок
 [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases), архив `mpv-dev-x86_64-*.7z`).
 Путь к библиотеке можно задать переменной `LUMEO_MPV`. Без libmpv изображения работают как обычно.
+libmpv загружается только при открытии первого видео или аудио.
+
+Переменные окружения для диагностики:
+
+- `LUMEO_GPU=high` или `LUMEO_GPU=low` — выбрать дискретную или встроенную видеокарту
+  (по умолчанию та, которую Windows назначает приложению).
+- `LUMEO_PROFILE=1` — раз в секунду писать в лог число кадров, время кадра и занятую память
+  (запуск из консоли с `RUST_LOG=lumeo=info`).
 
 CI (GitHub Actions, `windows-latest`) собирает архив `lumeo-windows-x64.zip` с `lumeo.exe` и `libmpv-2.dll`.
 Релиз выпускается тегом: поднимите `version` в `Cargo.toml`, затем `git tag v0.2.0 && git push origin v0.2.0`,

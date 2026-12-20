@@ -102,17 +102,21 @@ impl Pool {
     }
 }
 
-/// Decoded images, newest last; evicted by byte budget.
+/// Decoded images, newest last. Still images keep only their GPU texture
+/// (pixels are released after upload), so the cache is bounded by two
+/// budgets: pixel bytes in RAM and texture bytes on the GPU.
 pub struct ImageCache {
     map: HashMap<PathBuf, Arc<Decoded>>,
     order: VecDeque<PathBuf>,
-    bytes: u64,
-    budget: u64,
+    ram: u64,
+    gpu: u64,
+    ram_budget: u64,
+    gpu_budget: u64,
 }
 
 impl ImageCache {
-    pub fn new(budget: u64) -> Self {
-        ImageCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, budget }
+    pub fn new(ram_budget: u64, gpu_budget: u64) -> Self {
+        ImageCache { map: HashMap::new(), order: VecDeque::new(), ram: 0, gpu: 0, ram_budget, gpu_budget }
     }
 
     pub fn get(&mut self, path: &Path) -> Option<Arc<Decoded>> {
@@ -136,13 +140,15 @@ impl ImageCache {
             }
         }
         self.remove(&path);
-        self.bytes += d.bytes();
+        self.ram += d.bytes();
+        self.gpu += d.gpu_bytes();
         self.map.insert(path.clone(), d);
         self.order.push_back(path);
-        while self.bytes > self.budget && self.order.len() > 1 {
+        while (self.ram > self.ram_budget || self.gpu > self.gpu_budget) && self.order.len() > 1 {
             if let Some(p) = self.order.pop_front() {
                 if let Some(d) = self.map.remove(&p) {
-                    self.bytes = self.bytes.saturating_sub(d.bytes());
+                    self.ram = self.ram.saturating_sub(d.bytes());
+                    self.gpu = self.gpu.saturating_sub(d.gpu_bytes());
                 }
             }
         }
@@ -150,8 +156,18 @@ impl ImageCache {
 
     pub fn remove(&mut self, path: &Path) {
         if let Some(d) = self.map.remove(path) {
-            self.bytes = self.bytes.saturating_sub(d.bytes());
+            self.ram = self.ram.saturating_sub(d.bytes());
+            self.gpu = self.gpu.saturating_sub(d.gpu_bytes());
             self.order.retain(|p| p != path);
+        }
+    }
+
+    /// Forget everything except the given paths (used when memory matters
+    /// more than instant navigation, e.g. when a window is minimised).
+    pub fn retain_only(&mut self, keep: &[&Path]) {
+        let drop: Vec<PathBuf> = self.order.iter().filter(|p| !keep.contains(&p.as_path())).cloned().collect();
+        for p in drop {
+            self.remove(&p);
         }
     }
 }
@@ -161,6 +177,9 @@ pub struct Loader {
     pub io_pool: Pool,
     pub thumb_pool: Pool,
     pub cache: ImageCache,
+    /// Set once the GPU exists: decoded still images are uploaded on the
+    /// worker that decoded them, off the UI thread.
+    pub uploader: Option<crate::gfx::Uploader>,
     inflight: HashSet<(PathBuf, Stage)>,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
@@ -176,10 +195,13 @@ impl Loader {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let (tx, rx) = unbounded();
         Loader {
-            pool: Pool::new((n - 1).clamp(2, 6), "decode"),
+            // A 24 MP decode needs ~250 MB at its peak (pixels, colour
+            // conversion and upload staging), so only two run at once.
+            pool: Pool::new(2, "decode"),
             io_pool: Pool::new(2, "io"),
             thumb_pool: Pool::new((n / 2).clamp(2, 4), "thumb"),
-            cache: ImageCache::new(1_600_000_000),
+            cache: ImageCache::new(256 << 20, 640 << 20),
+            uploader: None,
             inflight: HashSet::new(),
             tx,
             rx,
@@ -204,8 +226,14 @@ impl Loader {
         self.inflight.insert(key);
         let (tx, waker) = self.sender();
         let path = path.to_path_buf();
+        let up = self.uploader.clone();
         self.pool.spawn(prio, move || {
-            let result = super::decode::decode(&path, stage).map(Arc::new);
+            let result = super::decode::decode(&path, stage).map(|mut d| {
+                if let Some(up) = &up {
+                    d.upload_and_release(up, &path, stage);
+                }
+                Arc::new(d)
+            });
             let _ = tx.send(Msg::Decoded { path, stage, result });
             waker();
         });

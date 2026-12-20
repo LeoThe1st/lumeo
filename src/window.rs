@@ -96,6 +96,8 @@ pub struct GalleryState {
     pub subfolders: Vec<PathBuf>,
     pub loading: bool,
     pub key: String,
+    /// Highlighted item: a click selects, a double click or Enter opens.
+    pub selected: Option<PathBuf>,
 }
 
 pub struct ShortcutsState {
@@ -177,6 +179,14 @@ pub struct Win {
     pub cursor_visible: bool,
     pub audio_list_scroll: f32,
     pub selecting: Option<Vec2>,
+    /// When the last frame was presented, and the shortest gap allowed
+    /// between frames (a little under the display's refresh period).
+    pub last_frame_at: Instant,
+    pub frame_interval: std::time::Duration,
+    /// The next frame must not be delayed (the window was resized).
+    pub frame_now: bool,
+    /// The surface can't be drawn (minimised or occluded).
+    pub hidden: bool,
 }
 
 impl Win {
@@ -211,7 +221,18 @@ impl Win {
             cursor_visible: true,
             audio_list_scroll: 0.0,
             selecting: None,
+            last_frame_at: Instant::now() - std::time::Duration::from_secs(1),
+            frame_interval: std::time::Duration::from_millis(14),
+            frame_now: true,
+            hidden: false,
         }
+    }
+
+    /// Re-read the refresh rate of the monitor the window is on.
+    pub fn update_frame_interval(&mut self) {
+        let mhz = self.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000).clamp(24_000, 500_000);
+        // 85% of the period: never slower than the display, never far faster
+        self.frame_interval = std::time::Duration::from_micros(850_000_000 / mhz as u64);
     }
 
     pub fn tab(&self) -> &Tab {
