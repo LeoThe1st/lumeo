@@ -8,6 +8,17 @@ winit + wgpu (DX12/Vulkan) и собственный immediate-mode интерф
 *A fast Windows photo/video/audio viewer in Rust (winit + wgpu, custom UI). Camera RAW,
 tabs, Explorer sort order, filmstrip, gallery, command palette, basic non-destructive editing.*
 
+## Установка
+
+1. Скачайте `lumeo-vX.Y.Z-windows-x64.zip` со страницы [Releases](https://github.com/LeoThe1st/lumeo/releases/latest).
+2. Распакуйте в любую папку: `libmpv-2.dll` должна лежать рядом с `lumeo.exe`.
+3. Запустите `lumeo.exe`. Чтобы открывать файлы двойным щелчком, один раз выполните
+   `lumeo.exe --register` (права администратора не нужны).
+
+Нужна Windows 10/11 x64. Для HEIC и AVIF нужны расширения «HEIF Image Extensions» и
+«AV1 Video Extension» из Microsoft Store. Сборка не подписана, поэтому SmartScreen может
+предупредить при первом запуске: «Подробнее» → «Выполнить в любом случае».
+
 ## Возможности
 
 - **Форматы изображений:** JPEG, PNG/APNG, GIF (анимация), WebP (анимация), AVIF, HEIC/HEIF и JPEG XR
@@ -75,6 +86,8 @@ cargo build --release
 Путь к библиотеке можно задать переменной `LUMEO_MPV`. Без libmpv изображения работают как обычно.
 
 CI (GitHub Actions, `windows-latest`) собирает архив `lumeo-windows-x64.zip` с `lumeo.exe` и `libmpv-2.dll`.
+Релиз выпускается тегом: поднимите `version` в `Cargo.toml`, затем `git tag v0.2.0 && git push origin v0.2.0`,
+и CI приложит архив к релизу на GitHub.
 
 Командная строка:
 
