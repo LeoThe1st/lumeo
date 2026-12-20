@@ -1,0 +1,261 @@
+//! Per-window state: tabs, overlays, menus, toasts and input.
+
+use crate::app::App;
+use crate::commands::Command;
+use crate::geom::Vec2;
+use crate::gfx::WindowGfx;
+use crate::tab::Tab;
+use crate::ui::{Icon, Input, UiState};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use winit::window::{Window, WindowId};
+
+pub type Deferred = Box<dyn FnOnce(&mut App, WindowId)>;
+
+pub enum Action {
+    Cmd(Command),
+    Do(Deferred),
+}
+
+impl Action {
+    pub fn run(f: impl FnOnce(&mut App, WindowId) + 'static) -> Action {
+        Action::Do(Box::new(f))
+    }
+}
+
+pub enum MenuItem {
+    Item { label: String, shortcut: String, icon: Option<Icon>, enabled: bool, checked: Option<bool>, action: Option<Action> },
+    Separator,
+    Header(String),
+}
+
+impl MenuItem {
+    pub fn cmd(label: impl Into<String>, shortcut: impl Into<String>, icon: Option<Icon>, c: Command) -> MenuItem {
+        MenuItem::Item { label: label.into(), shortcut: shortcut.into(), icon, enabled: true, checked: None, action: Some(Action::Cmd(c)) }
+    }
+    pub fn act(label: impl Into<String>, icon: Option<Icon>, a: Action) -> MenuItem {
+        MenuItem::Item { label: label.into(), shortcut: String::new(), icon, enabled: true, checked: None, action: Some(a) }
+    }
+    pub fn check(label: impl Into<String>, checked: bool, a: Action) -> MenuItem {
+        MenuItem::Item { label: label.into(), shortcut: String::new(), icon: None, enabled: true, checked: Some(checked), action: Some(a) }
+    }
+}
+
+pub struct Menu {
+    pub pos: Vec2,
+    pub items: Vec<MenuItem>,
+    pub opened: Instant,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    pub until: Instant,
+    pub key: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaletteMode {
+    Commands,
+    Files,
+    Folders,
+    Current,
+    Subfolders,
+}
+
+pub struct PaletteItem {
+    pub label: String,
+    pub detail: String,
+    pub icon: Icon,
+    pub shortcut: String,
+    pub path: Option<PathBuf>,
+    pub command: Option<Command>,
+    pub is_dir: bool,
+}
+
+pub struct PaletteState {
+    pub mode: PaletteMode,
+    pub query: String,
+    pub selected: usize,
+    pub scroll: f32,
+    pub items: Vec<PaletteItem>,
+    pub dirty: bool,
+    /// Candidate paths gathered in the background for file/folder modes.
+    pub pool: Vec<PathBuf>,
+    pub pool_serial: u64,
+    pub pool_ready: bool,
+}
+
+pub struct GalleryState {
+    /// None = recent files; Some(dir) = contents of a folder.
+    pub folder: Option<PathBuf>,
+    pub query: String,
+    pub scroll: f32,
+    pub items: Vec<PathBuf>,
+    pub subfolders: Vec<PathBuf>,
+    pub loading: bool,
+    pub key: String,
+}
+
+pub struct ShortcutsState {
+    pub filter: String,
+    pub scroll: f32,
+    pub capturing: Option<Command>,
+}
+
+pub struct ExportState {
+    pub audio_only: bool,
+    pub format: usize,
+    pub use_trim: bool,
+}
+
+pub struct ConfirmState {
+    pub text: String,
+    pub yes: Option<Action>,
+}
+
+pub enum Overlay {
+    None,
+    Gallery(GalleryState),
+    Palette(PaletteState),
+    Settings { scroll: f32 },
+    Shortcuts(ShortcutsState),
+    About,
+    Export(ExportState),
+    Confirm(ConfirmState),
+    Resize,
+}
+
+impl Overlay {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Overlay::None)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidePanel {
+    None,
+    Info,
+    Adjust,
+}
+
+pub struct TabDrag {
+    pub index: usize,
+    pub grab_dx: f32,
+    pub start: Vec2,
+    pub moved: bool,
+}
+
+pub struct Win {
+    pub window: Arc<Window>,
+    pub gfx: WindowGfx,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub ui: UiState,
+    pub input: Input,
+    pub overlay: Overlay,
+    pub menu: Option<Menu>,
+    pub toasts: Vec<Toast>,
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub side: SidePanel,
+    pub reading: bool,
+    pub slideshow: Option<Instant>,
+    pub last_mouse_move: Instant,
+    pub tab_drag: Option<TabDrag>,
+    pub drops: Vec<PathBuf>,
+    pub drop_deadline: Option<Instant>,
+    pub filmstrip_scroll: f32,
+    pub filmstrip_target: Option<usize>,
+    pub last_click: (Instant, Vec2, u8),
+    pub dirty: bool,
+    pub ime_allowed: bool,
+    pub closing: bool,
+    pub content_rect: crate::geom::Rect,
+    pub cursor: winit::window::CursorIcon,
+    pub cursor_visible: bool,
+    pub audio_list_scroll: f32,
+    pub selecting: Option<Vec2>,
+}
+
+impl Win {
+    pub fn new(window: Arc<Window>, gfx: WindowGfx) -> Win {
+        Win {
+            window,
+            gfx,
+            tabs: vec![Tab::new()],
+            active: 0,
+            ui: UiState::default(),
+            input: Input { focused: true, ..Default::default() },
+            overlay: Overlay::None,
+            menu: None,
+            toasts: Vec::new(),
+            fullscreen: false,
+            maximized: false,
+            side: SidePanel::None,
+            reading: false,
+            slideshow: None,
+            last_mouse_move: Instant::now(),
+            tab_drag: None,
+            drops: Vec::new(),
+            drop_deadline: None,
+            filmstrip_scroll: 0.0,
+            filmstrip_target: None,
+            last_click: (Instant::now(), Vec2::ZERO, 0),
+            dirty: true,
+            ime_allowed: false,
+            closing: false,
+            content_rect: crate::geom::Rect::ZERO,
+            cursor: winit::window::CursorIcon::Default,
+            cursor_visible: true,
+            audio_list_scroll: 0.0,
+            selecting: None,
+        }
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active.min(self.tabs.len() - 1)]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        let i = self.active.min(self.tabs.len() - 1);
+        &mut self.tabs[i]
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.window.scale_factor() as f32
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast_keyed(text, error, None);
+    }
+
+    pub fn toast_keyed(&mut self, text: impl Into<String>, error: bool, key: Option<&str>) {
+        let text = text.into();
+        let dur = if error { 5.0 } else { 2.2 };
+        let until = Instant::now() + std::time::Duration::from_secs_f32(dur);
+        if let Some(k) = key {
+            if let Some(t) = self.toasts.iter_mut().find(|t| t.key.as_deref() == Some(k)) {
+                t.text = text;
+                t.until = until;
+                t.error = error;
+                return;
+            }
+        }
+        self.toasts.push(Toast { text, error, until, key: key.map(|s| s.to_string()) });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+        self.dirty = true;
+    }
+
+    pub fn request_redraw(&mut self) {
+        self.dirty = true;
+        self.window.request_redraw();
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+}

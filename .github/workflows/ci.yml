@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Fetch libmpv
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest | ConvertFrom-Json
+          $asset = $rel.assets | Where-Object { $_.name -like 'mpv-dev-x86_64-v3-*.7z' } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -like 'mpv-dev-x86_64-*.7z' } | Select-Object -First 1 }
+          Invoke-WebRequest $asset.browser_download_url -OutFile mpv-dev.7z
+          7z e mpv-dev.7z libmpv-2.dll -olibmpv -y
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist/lumeo -Force | Out-Null
+          Copy-Item target/release/lumeo.exe dist/lumeo/
+          Copy-Item libmpv/libmpv-2.dll dist/lumeo/
+          Copy-Item README.md, LICENSE dist/lumeo/
+          Compress-Archive dist/lumeo/* dist/lumeo-windows-x64.zip
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $out = & dist/lumeo/lumeo.exe --version | Out-String
+          if ($out -notmatch 'lumeo') { throw "unexpected output: $out" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumeo-windows-x64
+          path: dist/lumeo-windows-x64.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
