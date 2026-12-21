@@ -112,8 +112,7 @@ pub struct UiState {
     pub cursor: CursorIcon,
     hover_id: Option<Id>,
     hover_since: Instant,
-    /// Rect of the widget hot in the previous frame: the topmost one under
-    /// the mouse, since later (higher) widgets overwrite `hot`.
+    /// Rect of the hot widget: the innermost (smallest) one under the mouse.
     hot_rect: Rect,
     hover_rect: Rect,
     pub tooltip: Option<(String, Rect)>,
@@ -300,9 +299,9 @@ impl<'a> Ui<'a> {
 
     /// Whether clicks at the mouse position belong to widget `id`. Widgets
     /// overlap (a list's background under its rows), and a press must go to
-    /// the topmost one, which isn't known until it's drawn. The widget hot in
-    /// the previous frame is that topmost one; if the mouse has left it, fall
-    /// back to the first widget that claims the press.
+    /// the innermost one, which isn't known until every widget is drawn. The
+    /// widget hot in the previous frame is that one; if the mouse has left
+    /// it, fall back to the first widget that claims the press.
     fn owns_click(&self, id: Id) -> bool {
         match self.st.hover_id {
             Some(h) if h == id => true,
@@ -317,8 +316,14 @@ impl<'a> Ui<'a> {
         let hovered = over && (self.st.active.is_none() || self.st.active == Some(id));
         let mut resp = Response { id, rect: r, hovered, ..Default::default() };
         if hovered {
-            self.st.hot = Some(id);
-            self.st.hot_rect = r;
+            // The innermost widget under the mouse is the hot one: rows sit
+            // inside their list, buttons inside the page, and a background
+            // may be registered before or after what is drawn on it.
+            let area = r.w() * r.h();
+            if self.st.hot.is_none() || area <= self.st.hot_rect.w() * self.st.hot_rect.h() {
+                self.st.hot = Some(id);
+                self.st.hot_rect = r;
+            }
             let owner = self.owns_click(id);
             if self.inp.pressed(Btn::Left) && owner && self.st.active.is_none() {
                 self.st.active = Some(id);

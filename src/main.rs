@@ -21,12 +21,21 @@ mod window;
 
 use std::path::PathBuf;
 
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Log how long startup has taken so far (`RUST_LOG=lumeo=info`).
+pub fn startup_mark(stage: &str) {
+    let t0 = *START.get_or_init(std::time::Instant::now);
+    log::info!("startup: {stage} at {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+}
+
 pub fn app_icon() -> Option<winit::window::Icon> {
     let s = 64;
     winit::window::Icon::from_rgba(icon_art::icon_rgba(s), s, s).ok()
 }
 
 fn main() {
+    START.get_or_init(std::time::Instant::now);
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut new_window = false;
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -67,6 +76,7 @@ fn main() {
     if single && instance::forward(&paths, new_window) {
         return;
     }
+    startup_mark("single-instance check");
     let event_loop = match winit::event_loop::EventLoop::<app::UserEvent>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
@@ -74,11 +84,13 @@ fn main() {
             return;
         }
     };
+    startup_mark("event loop");
     let proxy = event_loop.create_proxy();
     if single {
         instance::serve(proxy.clone());
     }
     let mut app = app::App::new(proxy, paths, new_window);
+    startup_mark("config");
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("{e}");
     }

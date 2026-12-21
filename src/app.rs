@@ -110,6 +110,7 @@ pub struct App {
     pub schedule: HashMap<WindowId, Option<Instant>>,
     pub pages: HashMap<PathBuf, (Arc<crate::gfx::GpuImage>, Instant)>,
     pub profiler: Option<Profiler>,
+    pub first_frame_done: bool,
 }
 
 pub fn theme_for(pref: ThemePref, system_dark: Option<bool>) -> Theme {
@@ -151,6 +152,7 @@ impl App {
             schedule: HashMap::new(),
             pages: HashMap::new(),
             profiler: std::env::var_os("LUMEO_PROFILE").map(|_| Profiler::default()),
+            first_frame_done: false,
         }
     }
 
@@ -200,9 +202,13 @@ impl App {
                 return None;
             }
         };
+        if first {
+            crate::startup_mark("window");
+        }
         let gfx = if first {
             match Renderer::new(window.clone(), el.owned_display_handle()) {
                 Ok((r, g)) => {
+                    crate::startup_mark("renderer");
                     let mut loader_up = Some(r.up.clone());
                     let wake = self.wake_pending.clone();
                     let proxy = self.proxy.clone();
@@ -214,7 +220,11 @@ impl App {
                     let theme = theme_for(self.config.theme, window.theme().map(|t| t == winit::window::Theme::Dark));
                     self.sh = Some(Shared {
                         renderer: r,
-                        text: TextSystem::new(),
+                        text: {
+                            let t = TextSystem::new();
+                            crate::startup_mark("fonts");
+                            t
+                        },
                         loader: {
                             let mut l = Loader::new(waker);
                             l.uploader = loader_up.take();
@@ -994,6 +1004,14 @@ impl App {
         w.input.end_frame();
         w.dirty = false;
         let wants = !w.hidden && (w.ui.wants_redraw || more_thumbs || !ok);
+        if ok && !self.first_frame_done {
+            self.first_frame_done = true;
+            crate::startup_mark("first frame");
+            if std::env::var_os("LUMEO_EXIT_AFTER_FIRST_FRAME").is_some() {
+                // smoke test: the app started and drew a frame
+                self.quit = true;
+            }
+        }
         if let Some(p) = self.profiler.as_mut() {
             let now = Instant::now();
             p.record(t_render - t_build, now - t_render, w.ui.wants_redraw, more_thumbs, !ok);

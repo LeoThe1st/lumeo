@@ -133,6 +133,7 @@ impl Renderer {
             }
         }
         let (instance, surface, adapter) = found.ok_or(last_err)?;
+        crate::startup_mark("gpu adapter");
         let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
         log::info!("adapter: {adapter_name}");
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
@@ -146,6 +147,7 @@ impl Renderer {
         }))
         .map_err(|e| format!("device: {e}"))?;
         device.on_uncaptured_error(Arc::new(|e| log::error!("wgpu: {e}")));
+        crate::startup_mark("gpu device");
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -347,6 +349,7 @@ impl Renderer {
         let size = std::mem::size_of::<ImageUniform>() as u64;
         let image_stride = size.div_ceil(align) * align;
 
+        crate::startup_mark("pipelines");
         let glyph_cache = glyphon::Cache::new(&device);
         let atlas = glyphon::TextAtlas::with_color_mode(&device, &queue, &glyph_cache, format, glyphon::ColorMode::Web);
 

@@ -44,6 +44,23 @@ jobs:
         run: |
           $out = & dist/lumeo/lumeo.exe --version | Out-String
           if ($out -notmatch 'lumeo') { throw "unexpected output: $out" }
+      - name: Startup test
+        shell: pwsh
+        env:
+          LUMEO_EXIT_AFTER_FIRST_FRAME: '1'
+          LUMEO_MULTI_INSTANCE: '1'
+          RUST_LOG: lumeo=info
+        run: |
+          # start twice (cold, then warm) and print how long each stage took
+          $env:LUMEO_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'lumeo-cfg'
+          foreach ($run in 1, 2) {
+            $log = "startup$run.log"
+            $p = Start-Process dist/lumeo/lumeo.exe -PassThru -RedirectStandardError $log
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); Get-Content $log; throw "no frame within 60 s" }
+            Write-Host "--- run $run"
+            Get-Content $log
+            if (-not (Select-String -Path $log -Pattern 'first frame' -Quiet)) { throw "no frame drawn" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: lumeo-windows-x64
