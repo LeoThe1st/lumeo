@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod color;
 mod commands;
 mod config;
 mod edit;
@@ -12,6 +13,7 @@ mod gfx;
 mod i18n;
 mod icon_art;
 mod instance;
+mod logging;
 mod media;
 mod platform;
 mod tab;
@@ -36,7 +38,6 @@ pub fn app_icon() -> Option<winit::window::Icon> {
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut new_window = false;
     let mut paths: Vec<PathBuf> = Vec::new();
     for a in std::env::args_os().skip(1) {
@@ -68,6 +69,7 @@ fn main() {
             _ => paths.push(PathBuf::from(a)),
         }
     }
+    logging::init();
     let paths: Vec<PathBuf> = paths
         .into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
@@ -80,7 +82,7 @@ fn main() {
     let event_loop = match winit::event_loop::EventLoop::<app::UserEvent>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("event loop: {e}");
+            log::error!("event loop: {e}");
             return;
         }
     };
@@ -91,7 +93,17 @@ fn main() {
     }
     let mut app = app::App::new(proxy, paths, new_window);
     startup_mark("config");
-    if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("{e}");
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run_app(&mut app)));
+    match run {
+        Ok(Ok(())) => log::info!("exit"),
+        Ok(Err(e)) => log::error!("event loop: {e}"),
+        Err(_) => {
+            // the panic hook has already written the details to the log
+            let text = i18n::tf("crash.text", &[&logging::log_path().display().to_string()]);
+            if std::env::var_os("LUMEO_TEST_CRASH").is_none() {
+                rfd::MessageDialog::new().set_title("Lumeo").set_level(rfd::MessageLevel::Error).set_description(text).show();
+            }
+            std::process::exit(101);
+        }
     }
 }

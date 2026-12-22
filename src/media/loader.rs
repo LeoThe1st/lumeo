@@ -21,6 +21,10 @@ pub enum Msg {
     ExportDone { id: u64, path: PathBuf, result: Result<(), String> },
     Gallery { key: String, items: Vec<PathBuf> },
     Search { serial: u64, items: Vec<PathBuf> },
+    FolderChanged(super::watch::Changes),
+    /// A folder that changed, listed again for every tab that shows it.
+    Relisted { listing: Listing },
+    MonitorColor { window: winit::window::WindowId, profile: Option<Arc<crate::color::Profile>> },
     OpenPaths { paths: Vec<PathBuf>, new_window: bool },
 }
 
@@ -181,6 +185,8 @@ pub struct Loader {
     /// worker that decoded them, off the UI thread.
     pub uploader: Option<crate::gfx::Uploader>,
     inflight: HashSet<(PathBuf, Stage)>,
+    /// Files that changed on disk while they were being decoded.
+    stale: HashSet<PathBuf>,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub waker: Waker,
@@ -203,6 +209,7 @@ impl Loader {
             cache: ImageCache::new(256 << 20, 640 << 20),
             uploader: None,
             inflight: HashSet::new(),
+            stale: HashSet::new(),
             tx,
             rx,
             waker,
@@ -228,7 +235,10 @@ impl Loader {
         let path = path.to_path_buf();
         let up = self.uploader.clone();
         self.pool.spawn(prio, move || {
-            let result = super::decode::decode(&path, stage).map(|mut d| {
+            // a codec that panics on a broken file must not leave it "loading"
+            let decoded = std::panic::catch_unwind(|| super::decode::decode(&path, stage))
+                .unwrap_or_else(|_| Err("the decoder failed on this file".into()));
+            let result = decoded.map(|mut d| {
                 if let Some(up) = &up {
                     d.upload_and_release(up, &path, stage);
                 }
@@ -239,8 +249,25 @@ impl Loader {
         });
     }
 
-    pub fn decode_finished(&mut self, path: &Path, stage: Stage) {
+    /// The file changed on disk: forget what was decoded from it. A decode that
+    /// is running now may have read the old contents.
+    pub fn invalidate(&mut self, path: &Path) {
+        self.cache.remove(path);
+        if self.is_loading(path) {
+            self.stale.insert(path.to_path_buf());
+        }
+    }
+
+    /// Returns false when the result is out of date and must be dropped.
+    pub fn decode_finished(&mut self, path: &Path, stage: Stage) -> bool {
         self.inflight.remove(&(path.to_path_buf(), stage));
+        if !self.stale.contains(path) {
+            return true;
+        }
+        if !self.is_loading(path) {
+            self.stale.remove(path);
+        }
+        false
     }
 
     pub fn is_loading(&self, path: &Path) -> bool {

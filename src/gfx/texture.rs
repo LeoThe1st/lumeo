@@ -35,6 +35,8 @@ pub struct GpuImage {
     pub width: u32,
     pub height: u32,
     pub tiles: Vec<Tile>,
+    /// Colour space of the pixels (`None` = sRGB).
+    pub color: Option<Arc<crate::color::Profile>>,
 }
 
 impl GpuImage {
@@ -150,7 +152,7 @@ impl Uploader {
         if any_mips {
             self.queue.submit(Some(encoder.finish()));
         }
-        GpuImage { width: w, height: h, tiles }
+        GpuImage { width: w, height: h, tiles, color: None }
     }
 
     /// Single-texture upload without tiling (thumbnails, video frames).

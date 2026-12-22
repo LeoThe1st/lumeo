@@ -12,6 +12,8 @@ pub use texture::{GpuImage, GpuTexture, Uploader};
 
 use crate::geom::{Color, Rect};
 use draw::{Cmd, ShapeInstance};
+use crate::color::Profile;
+use std::collections::HashMap;
 use std::sync::Arc;
 use winit::window::Window;
 
@@ -47,6 +49,14 @@ pub struct Renderer {
     image_pipeline: wgpu::RenderPipeline,
     globals_bgl: wgpu::BindGroupLayout,
     image_bgl: wgpu::BindGroupLayout,
+    cube_bgl: wgpu::BindGroupLayout,
+    /// Bound when an image needs no colour conversion.
+    no_cube: wgpu::BindGroup,
+    /// Conversion tables by (image profile, monitor profile), 0 = sRGB.
+    /// `None`: the two look the same, no table needed.
+    cubes: HashMap<(u64, u64), Option<wgpu::BindGroup>>,
+    /// Convert image colours to the monitor's (user setting).
+    pub color_managed: bool,
     /// Texture creation and upload, shared with the background loader.
     pub up: Uploader,
     image_stride: u64,
@@ -76,6 +86,8 @@ pub struct WindowGfx {
     image_cap: u64,
     text_renderers: Vec<glyphon::TextRenderer>,
     viewport: glyphon::Viewport,
+    /// Colour profile of the monitor the window is on (`None` = sRGB).
+    pub display: Option<Arc<Profile>>,
 }
 
 fn premul_blend() -> Option<wgpu::BlendState> {
@@ -205,6 +217,22 @@ impl Renderer {
             label: Some("texture"),
             entries: &tex_entries,
         });
+        let cube_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("colour table"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                tex_entries[1],
+            ],
+        });
         let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mip"),
             entries: &tex_entries,
@@ -261,7 +289,7 @@ impl Renderer {
 
         let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("image"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&image_bgl), Some(&texture_bgl)],
+            bind_group_layouts: &[Some(&globals_bgl), Some(&image_bgl), Some(&texture_bgl), Some(&cube_bgl)],
             immediate_size: 0,
         });
         let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -353,6 +381,7 @@ impl Renderer {
         let glyph_cache = glyphon::Cache::new(&device);
         let atlas = glyphon::TextAtlas::with_color_mode(&device, &queue, &glyph_cache, format, glyphon::ColorMode::Web);
 
+        let no_cube = cube_bind_group(&device, &queue, &cube_bgl, &sampler_linear, 1, &[[0.0; 3]]);
         let max_texture = limits.max_texture_dimension_2d.min(16384);
         let mut r = Renderer {
             instance,
@@ -364,6 +393,10 @@ impl Renderer {
             image_pipeline,
             globals_bgl,
             image_bgl,
+            cube_bgl,
+            no_cube,
+            cubes: HashMap::new(),
+            color_managed: true,
             up: Uploader {
                 device: device.clone(),
                 queue: queue.clone(),
@@ -441,6 +474,7 @@ impl Renderer {
             image_cap,
             text_renderers: Vec::new(),
             viewport,
+            display: None,
         }
     }
 
@@ -473,6 +507,30 @@ impl Renderer {
             }],
         });
         (buf, bg)
+    }
+
+    /// Make sure the colour table for this conversion exists. Returns its key,
+    /// or `None` when the image can be drawn as it is.
+    fn prepare_cube(&mut self, src: Option<&Arc<Profile>>, dst: Option<&Arc<Profile>>) -> Option<(u64, u64)> {
+        let key = (src.map_or(0, |p| p.id), dst.map_or(0, |p| p.id));
+        if !self.color_managed || key.0 == key.1 {
+            return None;
+        }
+        if !self.cubes.contains_key(&key) {
+            let t0 = std::time::Instant::now();
+            let bg = crate::color::build_cube(src.map(|p| &**p), dst.map(|p| &**p)).map(|c| {
+                cube_bind_group(&self.device, &self.queue, &self.cube_bgl, &self.up.sampler_linear, crate::color::CUBE as u32, &c)
+            });
+            log::info!(
+                "colour: {} -> {}: {} ({:.1} ms)",
+                src.map_or("sRGB", |p| &p.name),
+                dst.map_or("sRGB", |p| &p.name),
+                if bg.is_some() { "converted" } else { "same" },
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            self.cubes.insert(key, bg);
+        }
+        self.cubes[&key].is_some().then_some(key)
     }
 
     pub fn resize(&self, wg: &mut WindowGfx, w: u32, h: u32) {
@@ -525,6 +583,15 @@ impl Renderer {
             self.queue.write_buffer(&wg.shape_buf, 0, bytemuck::cast_slice(&dl.shapes));
         }
 
+        // colour tables; 2 MB each, so start over rather than collect them forever
+        if self.cubes.len() > 24 {
+            self.cubes.clear();
+        }
+        let mut cubes: Vec<Option<(u64, u64)>> = Vec::with_capacity(dl.images.len());
+        for d in &dl.images {
+            cubes.push(self.prepare_cube(d.color.as_ref(), wg.display.as_ref()));
+        }
+
         // image uniforms
         if dl.images.len() as u64 > wg.image_cap {
             wg.image_cap = (dl.images.len() as u64).next_power_of_two();
@@ -548,6 +615,9 @@ impl Renderer {
                 if let Some(c) = &d.curve {
                     flags |= 4;
                     curve = **c;
+                }
+                if cubes[i].is_some() {
+                    flags |= 8;
                 }
                 let u = ImageUniform {
                     origin: [d.origin.x, d.origin.y],
@@ -680,6 +750,8 @@ impl Renderer {
                         pass.set_bind_group(0, &wg.globals_bg, &[]);
                         pass.set_bind_group(1, &wg.image_bg, &[(*idx as u64 * self.image_stride) as u32]);
                         pass.set_bind_group(2, if d.nearest { &d.tex.bind_nearest } else { &d.tex.bind_linear }, &[]);
+                        let cube = cubes[*idx].and_then(|k| self.cubes.get(&k)?.as_ref()).unwrap_or(&self.no_cube);
+                        pass.set_bind_group(3, cube, &[]);
                         pass.draw(0..4, 0..1);
                     }
                     Cmd::Texts { .. } => {
@@ -698,6 +770,46 @@ impl Renderer {
         self.atlas.trim();
         FrameStatus::Presented
     }
+}
+
+fn cube_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    n: u32,
+    points: &[[f32; 3]],
+) -> wgpu::BindGroup {
+    use crate::color::half;
+    let texels: Vec<[u16; 4]> = points.iter().map(|p| [half(p[0]), half(p[1]), half(p[2]), half(1.0)]).collect();
+    let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("colour table"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(&texels),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 8), rows_per_image: Some(n) },
+        size,
+    );
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("colour table"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&texture.create_view(&wgpu::TextureViewDescriptor::default())),
+            },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
 }
 
 impl std::ops::Deref for Renderer {

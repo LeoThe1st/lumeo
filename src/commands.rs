@@ -125,6 +125,7 @@ commands! {
     SortExplorer = "sort.explorer", Always, [];
     SortReverse = "sort.reverse", Always, [];
     RegisterAssoc = "app.registerAssoc", Always, [];
+    OpenLog = "app.openLog", Always, [];
     Escape = "app.escape", Always, ["Escape"];
 }
 

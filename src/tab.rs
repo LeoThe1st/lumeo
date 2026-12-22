@@ -189,6 +189,8 @@ pub struct Tab {
     pub load_started: Instant,
     pub reading_scroll: f32,
     pub raw_full_requested: bool,
+    /// The file changed on disk: show the next decode in place of this one.
+    pub reload: bool,
 }
 
 impl Tab {
@@ -208,6 +210,7 @@ impl Tab {
             load_started: Instant::now(),
             reading_scroll: 0.0,
             raw_full_requested: false,
+            reload: false,
         }
     }
 

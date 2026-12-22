@@ -199,6 +199,7 @@ pub fn sort_entries(entries: &mut [Entry], mode: SortMode, explorer: Option<&[Pa
 }
 
 /// Result of listing a folder in the background.
+#[derive(Clone)]
 pub struct Listing {
     pub dir: PathBuf,
     pub entries: Vec<Entry>,
@@ -279,8 +280,8 @@ impl Navigator {
             if let Some(e) = self.entries.get(i + d) {
                 out.push(e);
             }
-            if i >= d {
-                out.push(&self.entries[i - d]);
+            if let Some(e) = i.checked_sub(d).and_then(|k| self.entries.get(k)) {
+                out.push(e);
             }
         }
         out
@@ -321,5 +322,9 @@ mod tests {
         assert_eq!(nav.step(1, Some(0), false), Some(2));
         assert_eq!(nav.step(-1, None, false), None);
         assert_eq!(nav.step(-1, None, true), Some(2));
+        // files deleted by another program: the index may point past the end
+        let empty = Navigator { index: Some(1), ..Default::default() };
+        assert!(empty.neighbors(2).is_empty());
+        assert_eq!(empty.step(1, None, true), None);
     }
 }

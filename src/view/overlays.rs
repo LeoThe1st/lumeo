@@ -391,6 +391,8 @@ fn settings(ui: &mut Ui, cx: &mut Cx, area: Rect, scroll: &mut f32) -> bool {
     y += rh;
     changed |= ui.toggle(full(y), id("set.smooth"), &mut c.smooth_pixels, t("settings.smoothPixels"));
     y += rh;
+    changed |= ui.toggle(full(y), id("set.color"), &mut c.color_managed, t("settings.colorManaged"));
+    y += rh;
     label(ui, y, &format!("{} ({:.1} s)", t("settings.slideshow"), c.slideshow_seconds));
     let mut v = c.slideshow_seconds;
     if ui.slider(Rect::from_xywh(ctl_x, y, ctl_w, rh), id("set.slide"), &mut v, 1.0, 15.0) {
@@ -566,7 +568,7 @@ fn shortcuts(ui: &mut Ui, cx: &mut Cx, area: Rect, s: &mut crate::window::Shortc
 
 // ------------------------------------------------------------------ about / confirm / export / resize
 
-fn about(ui: &mut Ui, _cx: &mut Cx, area: Rect) -> bool {
+fn about(ui: &mut Ui, cx: &mut Cx, area: Rect) -> bool {
     let th = ui.th.clone();
     let card = modal_card(ui, area, ui.sp(440.0), ui.sp(300.0));
     if super::clicked_outside(ui, card) {
@@ -584,6 +586,10 @@ fn about(ui: &mut Ui, _cx: &mut Cx, area: Rect) -> bool {
     y += logo + ui.sp(18.0);
     let l = ui.layout(t("about.text"), ui.font(13.0).wrap(body.w() - pad * 2.0));
     ui.dl.text_layout(&l, vec2(body.x0 + pad, y), th.text_dim);
+    let r = Rect::from_xywh(body.x0 + pad, card.y1 - ui.sp(52.0), ui.sp(170.0), ui.sp(32.0));
+    if ui.button(r, id("about.log"), t("about.log"), false).clicked {
+        cx.cmd(Command::OpenLog);
+    }
     !close
 }
 

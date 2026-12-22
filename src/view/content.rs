@@ -513,7 +513,7 @@ fn page_texture(cx: &mut Cx, path: &std::path::Path) -> Option<Arc<GpuImage>> {
         Some(d) if d.gpu.is_some() || d.has_pixels() => {
             let g = match &d.gpu {
                 Some(g) => g.clone(),
-                None => Arc::new(cx.renderer.upload_image(d.width, d.height, d.first(), true)),
+                None => Arc::new(d.upload(&cx.renderer.up, 0)),
             };
             cx.pages.insert(path.to_path_buf(), (g.clone(), Instant::now()));
             // bound the page cache

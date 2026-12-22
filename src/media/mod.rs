@@ -7,6 +7,7 @@ pub mod mpv;
 pub mod player;
 pub mod raw;
 pub mod thumbs;
+pub mod watch;
 
 use std::path::Path;
 

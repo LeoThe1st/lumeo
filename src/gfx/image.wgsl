@@ -14,7 +14,7 @@ struct Draw {
     uv0: vec2<f32>,
     uv1: vec2<f32>,
     size: vec2<f32>,
-    // x: corner radius, y: opacity, z: flags (1 = opaque, 2 = adjust, 4 = curve), w: unused
+    // x: corner radius, y: opacity, z: flags (1 = opaque, 2 = adjust, 4 = curve, 8 = colour table), w: unused
     misc: vec4<f32>,
     // x: exposure (EV), y: contrast, z: saturation, w: gamma
     adj: vec4<f32>,
@@ -26,6 +26,9 @@ struct Draw {
 @group(1) @binding(0) var<uniform> d: Draw;
 @group(2) @binding(0) var tex: texture_2d<f32>;
 @group(2) @binding(1) var samp: sampler;
+// image colour space -> monitor colour space
+@group(3) @binding(0) var cube: texture_3d<f32>;
+@group(3) @binding(1) var cube_samp: sampler;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -103,6 +106,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
     if ((flags & 4u) != 0u) {
         rgb = vec3<f32>(curve_at(rgb.r), curve_at(rgb.g), curve_at(rgb.b));
+    }
+    if ((flags & 8u) != 0u) {
+        let n = f32(textureDimensions(cube).x);
+        let p = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * ((n - 1.0) / n) + vec3<f32>(0.5 / n);
+        rgb = textureSampleLevel(cube, cube_samp, p, 0.0).rgb;
     }
     var a = c.a * d.misc.y;
     if (d.misc.x > 0.0) {

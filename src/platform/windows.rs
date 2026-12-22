@@ -110,6 +110,39 @@ fn wic_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     }
 }
 
+/// Colour space of a frame: WIC decodes the numbers but doesn't convert them.
+/// iPhone photos (HEIC) are Display P3, for example.
+fn wic_color(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> (Option<Vec<u8>>, Option<Arc<crate::color::Profile>>) {
+    unsafe {
+        let mut n = 0u32;
+        if frame.GetColorContexts(&mut [], &mut n).is_err() || n == 0 {
+            return (None, None);
+        }
+        let mut list: Vec<Option<IWICColorContext>> = (0..n.min(8)).map(|_| factory.CreateColorContext().ok()).collect();
+        if list.iter().any(|c| c.is_none()) || frame.GetColorContexts(&mut list, &mut n).is_err() {
+            return (None, None);
+        }
+        let mut adobe = false;
+        for c in list.iter().take(n as usize).flatten() {
+            match c.GetType() {
+                Ok(t) if t == WICColorContextProfile => {
+                    let mut len = 0u32;
+                    let _ = c.GetProfileBytes(&mut [], &mut len);
+                    let mut data = vec![0u8; len as usize];
+                    if len > 0 && c.GetProfileBytes(&mut data, &mut len).is_ok() {
+                        if let Some(p) = crate::color::Profile::from_icc(&data) {
+                            return (Some(data), Some(p));
+                        }
+                    }
+                }
+                Ok(t) if t == WICColorContextExifColorSpace => adobe |= c.GetExifColorSpace() == Ok(2),
+                _ => {}
+            }
+        }
+        (None, adobe.then(crate::color::Profile::adobe_rgb))
+    }
+}
+
 pub fn wic_decode(path: &Path) -> Result<Decoded, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -144,7 +177,8 @@ pub fn wic_decode(path: &Path) -> Result<Decoded, String> {
             .unwrap_or("WIC");
         let ext = crate::media::ext_of(path);
         let format = if ext == "avif" { "AVIF".to_string() } else { fmt.to_string() };
-        let info = ImageInfo { format, bit_depth: "8 bit".into(), has_alpha: true, ..Default::default() };
+        let (icc, color) = wic_color(&factory, &frame);
+        let info = ImageInfo { format, bit_depth: "8 bit".into(), has_alpha: true, icc, color, ..Default::default() };
         let img = image::RgbaImage::from_raw(width, height, buf).ok_or("bad WIC buffer")?;
         let mut dynimg = image::DynamicImage::ImageRgba8(img);
         if let Some(o) = image::metadata::Orientation::from_exif(orientation as u8) {
@@ -410,5 +444,193 @@ pub fn memory_usage() -> Option<u64> {
         let mut c = PROCESS_MEMORY_COUNTERS_EX2 { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
         GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb).ok()?;
         Some(c.PrivateWorkingSetSize as u64)
+    }
+}
+
+pub fn keep_awake(a: super::Awake) {
+    use windows::Win32::System::Power::*;
+    let flags = match a {
+        super::Awake::Normal => ES_CONTINUOUS,
+        super::Awake::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+        super::Awake::Display => ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+    };
+    if unsafe { SetThreadExecutionState(flags) }.0 == 0 {
+        log::warn!("SetThreadExecutionState failed");
+    }
+}
+
+pub fn is_removable(dir: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_CDROM: u32 = 5;
+    let Some(Component::Prefix(p)) = dir.components().next() else { return false };
+    let (Prefix::Disk(d) | Prefix::VerbatimDisk(d)) = p.kind() else { return false };
+    let root = HSTRING::from(format!("{}:\\", d as char));
+    let t = unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) };
+    t == DRIVE_REMOVABLE || t == DRIVE_CDROM
+}
+
+pub fn os_version() -> String {
+    let mut buf = [0u16; 32];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            &HSTRING::from("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    };
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if r == ERROR_SUCCESS { format!("Windows build {}", String::from_utf16_lossy(&buf[..n])) } else { "Windows".into() }
+}
+
+// --------------------------------------------------------------- monitor colours
+
+/// Windows converts sRGB windows to the display's colours itself: HDR or
+/// automatic colour management is on.
+fn system_converts_colors(device: &[u16]) -> Option<bool> {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
+            return None;
+        }
+        for p in paths.iter().take(np as usize) {
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = std::mem::size_of_val(&src) as u32;
+            src.header.adapterId = p.sourceInfo.adapterId;
+            src.header.id = p.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
+                continue;
+            }
+            let len = src.viewGdiDeviceName.iter().position(|&c| c == 0).unwrap_or(32);
+            if src.viewGdiDeviceName[..len] != device[..device.len() - 1] {
+                continue;
+            }
+            let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+            info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            info.header.size = std::mem::size_of_val(&info) as u32;
+            info.header.adapterId = p.targetInfo.adapterId;
+            info.header.id = p.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut info.header) != 0 {
+                return None;
+            }
+            // bit 1: advancedColorEnabled
+            return Some(info.Anonymous.value & 2 != 0);
+        }
+        None
+    }
+}
+
+pub fn monitor_icc(name: &str) -> Option<Vec<u8>> {
+    use windows::Win32::UI::ColorSystem::GetICMProfileW;
+    let device = wide(std::ffi::OsStr::new(name));
+    if system_converts_colors(&device) == Some(true) {
+        log::info!("monitor colours: converted by Windows (HDR or automatic colour management)");
+        return None;
+    }
+    let path = unsafe {
+        let hdc = CreateDCW(PCWSTR(device.as_ptr()), PCWSTR(device.as_ptr()), PCWSTR::null(), None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = GetICMProfileW(hdc, &mut len, Some(PWSTR(buf.as_mut_ptr()))).as_bool();
+        let _ = DeleteDC(hdc);
+        if !ok {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    };
+    log::info!("monitor colours: {}", path.display());
+    std::fs::read(path).ok()
+}
+
+// --------------------------------------------------------------- crash reports
+
+/// `module.dll+0x1234` for an address: enough to find the line in the .pdb.
+fn describe_address(addr: *const std::ffi::c_void) -> String {
+    use windows::Win32::System::LibraryLoader::*;
+    unsafe {
+        let mut h = HMODULE::default();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if GetModuleHandleExW(flags, PCWSTR(addr as *const u16), &mut h).is_err() {
+            return format!("{addr:p}");
+        }
+        let mut buf = [0u16; 260];
+        let n = GetModuleFileNameW(Some(h), &mut buf) as usize;
+        let name = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        let file = name.rsplit('\\').next().unwrap_or("?");
+        format!("{file}+{:#x}", addr as usize - h.0 as usize)
+    }
+}
+
+pub fn raw_stack() -> String {
+    use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 48];
+    let n = unsafe { RtlCaptureStackBackTrace(1, &mut frames, None) } as usize;
+    frames[..n].iter().map(|f| format!("    {}\n", describe_address(*f))).collect()
+}
+
+unsafe extern "system" fn on_crash(info: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    unsafe {
+        let text = match info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) {
+            Some(r) => format!("crash: exception {:#010x} at {}", r.ExceptionCode.0, describe_address(r.ExceptionAddress)),
+            None => "crash".to_string(),
+        };
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        crate::logging::append_raw(&format!("{text} in thread '{thread}'\n{}", raw_stack()));
+    }
+    0 // EXCEPTION_CONTINUE_SEARCH: let Windows report the crash as usual
+}
+
+pub fn install_crash_handler() {
+    unsafe {
+        windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(on_crash));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wic_reads_the_colour_profile() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let path = std::env::temp_dir().join(format!("lumeo-wic-{}.png", std::process::id()));
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 60, 40, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut parts = img_parts::DynImage::from_bytes(png.into()).unwrap().unwrap();
+        img_parts::ImageICC::set_icc_profile(&mut parts, Some(icc.clone().into()));
+        std::fs::write(&path, parts.encoder().bytes()).unwrap();
+        let d = wic_decode(&path);
+        let _ = std::fs::remove_file(&path);
+        let d = d.unwrap();
+        assert_eq!(&d.first()[..4], &[200, 60, 40, 255], "WIC must not convert the pixels");
+        assert_eq!(d.info.icc.as_deref(), Some(&icc[..]));
+        assert!(d.info.color.is_some());
+    }
+
+    #[test]
+    fn describes_code_addresses() {
+        let s = describe_address(describes_code_addresses as *const std::ffi::c_void);
+        assert!(s.contains("+0x"), "{s}");
+        assert!(raw_stack().contains("+0x"));
+        assert!(os_version().starts_with("Windows build "));
+        assert!(!is_removable(Path::new("C:\\Windows")));
     }
 }

@@ -187,6 +187,8 @@ pub struct Win {
     pub frame_now: bool,
     /// The surface can't be drawn (minimised or occluded).
     pub hidden: bool,
+    /// Monitor whose colour profile is in use (see App::check_monitor).
+    pub monitor: Option<String>,
 }
 
 impl Win {
@@ -225,6 +227,7 @@ impl Win {
             frame_interval: std::time::Duration::from_millis(14),
             frame_now: true,
             hidden: false,
+            monitor: None,
         }
     }
 

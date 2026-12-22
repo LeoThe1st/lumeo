@@ -437,6 +437,11 @@ pub struct SaveJob {
     pub path: PathBuf,
 }
 
+/// Formats whose EXIF and ICC profile survive saving.
+fn keeps_metadata(ext: &str) -> bool {
+    matches!(ext, "jpg" | "jpeg" | "png" | "webp")
+}
+
 pub fn save_image(mut job: SaveJob) -> Result<(), String> {
     let ext = crate::media::ext_of(&job.path);
     if !can_write(&ext) {
@@ -454,6 +459,10 @@ pub fn save_image(mut job: SaveJob) -> Result<(), String> {
             let mut px = (*f.rgba).clone();
             if needs_adjust {
                 apply_adjust(&mut px, &job.adjust, lut.as_ref());
+            }
+            // formats that can't carry the profile get sRGB pixels
+            if let (false, Some(c)) = (keeps_metadata(&ext), &job.info.color) {
+                crate::color::to_srgb(c, &mut px);
             }
             px
         })
@@ -497,7 +506,7 @@ pub fn save_image(mut job: SaveJob) -> Result<(), String> {
         }
     }
     // carry metadata over
-    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") && (job.info.exif.is_some() || job.info.icc.is_some()) {
+    if keeps_metadata(&ext) && (job.info.exif.is_some() || job.info.icc.is_some()) {
         use img_parts::{ImageEXIF, ImageICC};
         if let Ok(Some(mut dyn_img)) = img_parts::DynImage::from_bytes(img_parts::Bytes::from(out.clone())) {
             if let Some(mut exif) = job.info.exif.clone() {
@@ -671,6 +680,37 @@ mod tests {
     use super::*;
 
     /// Needs libmpv; run with `LUMEO_TEST_MEDIA=<clip.mp4> cargo test export -- --ignored`.
+    #[test]
+    fn saving_keeps_colours() {
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let info = crate::media::decode::ImageInfo { icc: Some(icc.clone()), ..Default::default() };
+        let px = [200u8, 60, 40, 255].repeat(16);
+        let image = Arc::new(Decoded::new(4, 4, vec![Frame { rgba: Arc::new(px), delay_ms: 0 }], info.clone(), false));
+        let save = |ext: &str| {
+            let path = std::env::temp_dir().join(format!("lumeo-save-{}.{ext}", std::process::id()));
+            save_image(SaveJob {
+                image: image.clone(),
+                adjust: Default::default(),
+                curve: vec![(0.0, 0.0), (1.0, 1.0)],
+                info: image.info.clone(),
+                quality: 90,
+                path: path.clone(),
+            })
+            .unwrap();
+            let d = crate::media::decode::decode(&path, crate::media::decode::Stage::Full).unwrap();
+            let _ = std::fs::remove_file(&path);
+            d
+        };
+        // PNG carries the profile: same numbers, same profile
+        let png = save("png");
+        assert_eq!(&png.first()[..3], &[200, 60, 40]);
+        assert_eq!(png.info.icc.as_ref(), Some(&icc));
+        // BMP can't: the numbers become sRGB (P3 red is redder)
+        let bmp = save("bmp");
+        assert!(bmp.info.color.is_none());
+        assert!(bmp.first()[0] > 210 && bmp.first()[1] < 50, "{:?}", &bmp.first()[..3]);
+    }
+
     #[test]
     #[ignore]
     fn export_trimmed_clip() {

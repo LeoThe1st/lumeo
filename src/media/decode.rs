@@ -18,6 +18,8 @@ pub struct ImageInfo {
     pub has_alpha: bool,
     pub exif: Option<Vec<u8>>,
     pub icc: Option<Vec<u8>>,
+    /// Colour space of the pixels (`None` = sRGB), from `icc` or `exif`.
+    pub color: Option<Arc<crate::color::Profile>>,
     /// Human readable metadata (label, value).
     pub props: Vec<(String, String)>,
 }
@@ -37,7 +39,10 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    pub fn new(width: u32, height: u32, frames: Vec<Frame>, info: ImageInfo, preview: bool) -> Decoded {
+    pub fn new(width: u32, height: u32, frames: Vec<Frame>, mut info: ImageInfo, preview: bool) -> Decoded {
+        if info.color.is_none() {
+            info.color = crate::color::image_profile(info.icc.as_deref(), info.exif.as_deref());
+        }
         Decoded { width, height, frames, info, preview, gpu: None, reload: None }
     }
     /// Bytes of pixel data held in RAM.
@@ -51,14 +56,19 @@ impl Decoded {
     pub fn has_pixels(&self) -> bool {
         !self.frames.is_empty() && self.frames.iter().all(|f| !f.rgba.is_empty())
     }
+    /// Upload one frame, tagged with this image's colour space.
+    pub fn upload(&self, up: &crate::gfx::Uploader, frame: usize) -> crate::gfx::GpuImage {
+        let mut g = up.upload_image(self.width, self.height, &self.frames[frame].rgba, true);
+        g.color = self.info.color.clone();
+        g
+    }
     /// Upload a still image to the GPU and drop its pixels from RAM; they are
     /// decoded again only when an edit, save or copy needs them.
     pub fn upload_and_release(&mut self, up: &crate::gfx::Uploader, path: &Path, stage: Stage) {
         if self.frames.len() != 1 || !self.has_pixels() {
             return;
         }
-        let g = up.upload_image(self.width, self.height, &self.frames[0].rgba, true);
-        self.gpu = Some(Arc::new(g));
+        self.gpu = Some(Arc::new(self.upload(up, 0)));
         self.frames[0].rgba = Arc::new(Vec::new());
         self.reload = Some((path.to_path_buf(), stage));
     }
@@ -217,7 +227,8 @@ fn collect_frames(frames: image::Frames, info: ImageInfo) -> Result<Decoded, Str
 fn decode_jxl(path: &Path) -> Result<Decoded, String> {
     let image = jxl_oxide::JxlImage::builder().open(path).map_err(|e| e.to_string())?;
     let mut info = ImageInfo { format: "JPEG XL".into(), ..Default::default() };
-    info.icc = image.original_icc().map(|v| v.to_vec());
+    // the decoder converts to its own output space: that is what the pixels are in
+    info.icc = Some(image.rendered_icc()).filter(|v| !v.is_empty());
     let n = image.num_loaded_keyframes().max(1);
     let (tps_num, tps_den) = image
         .image_header()
@@ -273,7 +284,11 @@ pub fn decode_thumbnail(path: &Path, max: u32) -> Result<(u32, u32, Vec<u8>), St
         }
     }
     let d = decode(path, Stage::Quick)?;
-    Ok(downscale(d.width, d.height, d.first(), max))
+    let (w, h, mut px) = downscale(d.width, d.height, d.first(), max);
+    if let Some(c) = &d.info.color {
+        crate::color::to_srgb(c, &mut px);
+    }
+    Ok((w, h, px))
 }
 
 pub fn downscale(w: u32, h: u32, rgba: &[u8], max: u32) -> (u32, u32, Vec<u8>) {

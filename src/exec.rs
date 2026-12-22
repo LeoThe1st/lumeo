@@ -238,6 +238,10 @@ fn copy_image(app: &mut App, wid: WindowId) {
                     let lut = if crate::edit::curve_is_identity(&curve) { None } else { Some(&lut) };
                     crate::edit::apply_adjust(&mut rgba, &adj, lut);
                 }
+                // the clipboard carries no profile: others expect sRGB
+                if let Some(c) = &d.info.color {
+                    crate::color::to_srgb(c, &mut rgba);
+                }
                 crate::platform::set_clipboard_image(w0, h0, &rgba)
             });
             Some(match result {
@@ -816,6 +820,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         SortType => set_sort(app, wid, Some(SortKey::Type)),
         SortExplorer => set_sort(app, wid, Some(SortKey::Explorer)),
         SortReverse => set_sort(app, wid, None),
+        OpenLog => crate::platform::reveal_in_file_manager(&crate::logging::log_path()),
         RegisterAssoc => match crate::platform::register_file_associations() {
             Ok(()) => {
                 app.toast(wid, t("toast.assocDone"), false);

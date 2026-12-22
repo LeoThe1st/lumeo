@@ -234,3 +234,75 @@ pub fn memory_usage() -> Option<u64> {
         Some(kb * 1024)
     }
 }
+
+/// What has to stay on while media plays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Awake {
+    #[default]
+    Normal,
+    /// No sleep, but the screen may turn off (music).
+    System,
+    /// The screen stays on (video, slideshow).
+    Display,
+}
+
+/// Lasts until the next call. Call it from the UI thread only: Windows ties
+/// the request to the thread.
+pub fn keep_awake(a: Awake) {
+    log::info!("keep awake: {a:?}");
+    #[cfg(windows)]
+    windows::keep_awake(a);
+}
+
+/// ICC profile of the monitor called `name` (as winit names it). `None` means
+/// sRGB, which is also right when Windows itself converts colours (HDR and
+/// automatic colour management).
+#[allow(unused_variables)]
+pub fn monitor_icc(name: &str) -> Option<Vec<u8>> {
+    if let Some(p) = std::env::var_os("LUMEO_MONITOR_ICC") {
+        return std::fs::read(p).ok();
+    }
+    #[cfg(windows)]
+    {
+        windows::monitor_icc(name)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Memory cards and USB sticks.
+#[allow(unused_variables)]
+pub fn is_removable(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_removable(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn os_version() -> String {
+    #[cfg(windows)]
+    {
+        windows::os_version()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::consts::OS.to_string()
+    }
+}
+
+/// Log crashes that aren't Rust panics (drivers, codecs, libmpv).
+pub fn install_crash_handler() {
+    #[cfg(windows)]
+    windows::install_crash_handler();
+}
+
+#[cfg(windows)]
+pub fn raw_stack() -> String {
+    windows::raw_stack()
+}

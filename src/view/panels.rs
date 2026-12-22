@@ -73,8 +73,8 @@ fn info_rows(w: &Win) -> Vec<(String, String)> {
             if d.frames.len() > 1 {
                 rows.push((t("info.frames").into(), d.frames.len().to_string()));
             }
-            if d.info.icc.is_some() {
-                rows.push(("ICC".into(), "✓".into()));
+            if let Some(c) = &d.info.color {
+                rows.push((t("info.color").into(), c.name.clone()));
             }
             for (k, v) in &d.info.props {
                 rows.push((k.clone(), v.clone()));

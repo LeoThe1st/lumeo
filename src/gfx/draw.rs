@@ -64,6 +64,8 @@ pub struct ImageDraw {
     pub nearest: bool,
     pub adjust: Option<Adjust>,
     pub curve: Option<Arc<[f32; 256]>>,
+    /// Colour space of the texture (`None` = sRGB).
+    pub color: Option<Arc<crate::color::Profile>>,
 }
 
 #[derive(Clone)]
@@ -263,6 +265,7 @@ impl DrawList {
             nearest: false,
             adjust: None,
             curve: None,
+            color: None,
         });
     }
 
@@ -313,6 +316,7 @@ impl DrawList {
                 nearest,
                 adjust,
                 curve: curve.clone(),
+                color: img.color.clone(),
             });
         }
     }

@@ -11,6 +11,8 @@ use crate::media::folder::{Navigator, SortKey};
 use crate::media::loader::{Loader, Msg, PRIO_CURRENT, PRIO_FULL, PRIO_PREFETCH};
 use crate::media::player::Player;
 use crate::media::thumbs::Thumbs;
+use crate::media::watch::{Changes, FolderWatcher};
+use crate::platform::Awake;
 use crate::media::{MediaKind, kind_of};
 use crate::tab::{Content, ImageContent, MediaContent, Tab};
 use crate::ui::{Btn, KeyPress, Theme};
@@ -111,6 +113,8 @@ pub struct App {
     pub pages: HashMap<PathBuf, (Arc<crate::gfx::GpuImage>, Instant)>,
     pub profiler: Option<Profiler>,
     pub first_frame_done: bool,
+    pub watcher: Option<FolderWatcher>,
+    pub awake: Awake,
 }
 
 pub fn theme_for(pref: ThemePref, system_dark: Option<bool>) -> Theme {
@@ -153,6 +157,8 @@ impl App {
             pages: HashMap::new(),
             profiler: std::env::var_os("LUMEO_PROFILE").map(|_| Profiler::default()),
             first_frame_done: false,
+            watcher: None,
+            awake: Awake::Normal,
         }
     }
 
@@ -263,6 +269,7 @@ impl App {
         let id = window.id();
         self.windows.insert(id, win);
         self.last_active = Some(id);
+        self.check_monitor(id, true);
         window.set_visible(true);
         window.request_redraw();
         Some(id)
@@ -433,6 +440,7 @@ impl App {
         tab.av = Default::default();
         tab.load_started = Instant::now();
         tab.raw_full_requested = false;
+        tab.reload = false;
         tab.reading_scroll = 0.0;
         tab.push_history(&path);
         if !relist {
@@ -564,7 +572,14 @@ impl App {
     fn handle_msg(&mut self, m: Msg) {
         match m {
             Msg::Decoded { path, stage, result } => {
-                self.sh().loader.decode_finished(&path, stage);
+                if !self.sh().loader.decode_finished(&path, stage) {
+                    // the file changed while it was being decoded: read it again
+                    let shown = self.windows.values().any(|w| w.tabs.iter().any(|t| t.path.as_deref() == Some(path.as_path())));
+                    if shown {
+                        self.sh().loader.request_decode(&path, Stage::Quick, PRIO_CURRENT);
+                    }
+                    return;
+                }
                 match result {
                     Ok(d) => {
                         self.sh().loader.cache.insert(path.clone(), d.clone());
@@ -572,6 +587,17 @@ impl App {
                             let mut touched = false;
                             for tab in w.tabs.iter_mut() {
                                 if tab.path.as_deref() != Some(path.as_path()) {
+                                    continue;
+                                }
+                                if std::mem::take(&mut tab.reload) {
+                                    let same = tab.image().is_some_and(|i| i.size() == (d.width, d.height));
+                                    if !same {
+                                        tab.view = Default::default();
+                                    }
+                                    tab.edit.reset();
+                                    tab.raw_full_requested = false;
+                                    tab.content = Content::Image(ImageContent::new(d.clone()));
+                                    touched = true;
                                     continue;
                                 }
                                 match &mut tab.content {
@@ -735,9 +761,275 @@ impl App {
                     }
                 }
             }
+            Msg::FolderChanged(c) => self.folder_changed(c),
+            Msg::Relisted { listing } => self.relisted(listing),
+            Msg::MonitorColor { window, profile } => {
+                if let Some(w) = self.windows.get_mut(&window) {
+                    if w.gfx.display.as_ref().map(|p| p.id) != profile.as_ref().map(|p| p.id) {
+                        log::info!("monitor {}: {}", w.monitor.as_deref().unwrap_or("?"), profile.as_ref().map_or("sRGB", |p| &p.name));
+                        w.gfx.display = profile;
+                        w.request_redraw();
+                    }
+                }
+            }
             Msg::OpenPaths { paths, new_window } => {
                 self.pending_open.push((paths, new_window));
             }
+        }
+    }
+
+    // ------------------------------------------------------- changes on disk
+
+    /// Watch the folders that are on screen.
+    fn update_watcher(&mut self) {
+        let Some(sh) = self.sh.as_ref() else { return };
+        let mut dirs: Vec<&std::path::Path> = Vec::new();
+        for w in self.windows.values() {
+            let gallery = match &w.overlay {
+                Overlay::Gallery(g) => g.folder.as_deref(),
+                _ => None,
+            };
+            let tabs = w.tabs.iter().filter_map(|t| t.nav.dir.as_deref().or_else(|| t.path.as_ref()?.parent()));
+            for d in tabs.chain(gallery) {
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+        }
+        if self.watcher.is_none() {
+            if dirs.is_empty() {
+                return;
+            }
+            let (tx, waker) = sh.loader.sender();
+            self.watcher = Some(FolderWatcher::new(tx, waker));
+        }
+        self.watcher.as_mut().unwrap().set_dirs(&dirs);
+    }
+
+    /// Another program changed files in a watched folder.
+    fn folder_changed(&mut self, c: Changes) {
+        let wids: Vec<WindowId> = self.windows.keys().copied().collect();
+        // follow renamed files
+        for (from, to) in &c.renames {
+            for wid in &wids {
+                let w = self.windows.get_mut(wid).unwrap();
+                for tab in w.tabs.iter_mut().filter(|t| t.path.as_deref() == Some(from.as_path()) && !t.edit.dirty()) {
+                    tab.path = Some(to.clone());
+                    for h in tab.history.iter_mut().filter(|h| *h == from) {
+                        *h = to.clone();
+                    }
+                    if let Some(e) = tab.nav.entries.iter_mut().find(|e| e.path == *from) {
+                        if let Some(ne) = crate::media::folder::Entry::from_path(to) {
+                            *e = ne;
+                        }
+                    }
+                    // the image can be decoded again from its new name only
+                    tab.reload = tab.image().is_some();
+                }
+                self.update_title(*wid);
+            }
+        }
+        // forget what was made from files that changed
+        for (path, stat) in &c.files {
+            let known = |t: &Tab| t.nav.entries.iter().find(|e| e.path == *path).map(|e| (e.modified, e.size));
+            // our own saves and events about attributes leave date and size as known
+            let same = stat.is_some() && self.windows.values().flat_map(|w| &w.tabs).filter_map(known).all(|k| Some(k) == *stat);
+            let listed = self.windows.values().flat_map(|w| &w.tabs).any(|t| known(t).is_some());
+            let sh = self.sh();
+            if !(same && listed) {
+                sh.loader.invalidate(path);
+                sh.thumbs.invalidate(path);
+                self.pages.remove(path);
+            }
+            for wid in &wids {
+                for i in 0..self.windows[wid].tabs.len() {
+                    let tab = &mut self.windows.get_mut(wid).unwrap().tabs[i];
+                    if tab.path.as_deref() != Some(path.as_path()) || tab.edit.dirty() {
+                        continue;
+                    }
+                    match stat {
+                        None => self.current_file_gone(*wid, i),
+                        Some(st) if known(tab).is_some_and(|k| k != *st) && !tab.is_av() => tab.reload = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // remember the new dates, so listing the folder again finds nothing new
+        for e in self.windows.values_mut().flat_map(|w| w.tabs.iter_mut()).flat_map(|t| t.nav.entries.iter_mut()) {
+            if let Some(Some((modified, size))) = c.files.get(&e.path) {
+                e.modified = *modified;
+                e.size = *size;
+            }
+        }
+        // decode what is shown again; the old picture stays until it is ready
+        let reload: Vec<PathBuf> =
+            self.windows.values().flat_map(|w| &w.tabs).filter(|t| t.reload).filter_map(|t| t.path.clone()).collect();
+        for p in reload {
+            self.sh().loader.request_decode(&p, Stage::Quick, PRIO_CURRENT);
+        }
+        self.relist(|d| c.dirs.contains(d));
+    }
+
+    /// The file in this tab was deleted: go to the one that took its place.
+    fn current_file_gone(&mut self, wid: WindowId, idx: usize) {
+        let Some(w) = self.windows.get_mut(&wid) else { return };
+        let tab = &mut w.tabs[idx];
+        let pos = tab.nav.entries.iter().position(|e| Some(&e.path) == tab.path.as_ref());
+        if let Some(p) = pos {
+            tab.nav.entries.remove(p);
+        }
+        // several files may have been deleted at once
+        let after = pos.unwrap_or(0).min(tab.nav.entries.len());
+        let (head, tail) = tab.nav.entries.split_at(after);
+        let next = tail.iter().chain(head.iter().rev()).find(|e| e.path.exists()).map(|e| e.path.clone());
+        match next {
+            Some(n) => self.load_into_tab(wid, idx, n, false),
+            None => {
+                tab.path = None;
+                tab.kind = None;
+                tab.reload = false;
+                tab.nav.index = None;
+                tab.content = Content::Empty;
+                w.request_redraw();
+                self.update_title(wid);
+            }
+        }
+    }
+
+    /// List folders again in the background, for tabs and open galleries.
+    fn relist(&mut self, which: impl Fn(&std::path::Path) -> bool) {
+        let sort = self.config.sort;
+        let Some(sh) = self.sh.as_ref() else { return };
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for w in self.windows.values() {
+            for t in &w.tabs {
+                if let Some(d) = t.nav.dir.as_ref().filter(|d| !t.nav.custom && which(d) && !dirs.contains(d)) {
+                    dirs.push(d.clone());
+                }
+            }
+            if let Overlay::Gallery(g) = &w.overlay {
+                if let Some(d) = g.folder.clone().filter(|d| which(d)) {
+                    let key = g.key.clone();
+                    sh.loader.spawn_io(move || {
+                        let l = crate::media::folder::list_sorted(&d, sort);
+                        Some(Msg::Gallery { key, items: l.entries.into_iter().map(|e| e.path).collect() })
+                    });
+                }
+            }
+        }
+        for d in dirs {
+            sh.loader.spawn_io(move || Some(Msg::Relisted { listing: crate::media::folder::list_sorted(&d, sort) }));
+        }
+    }
+
+    fn relisted(&mut self, listing: crate::media::folder::Listing) {
+        // a drive that went away lists as empty: keep what we have
+        if listing.entries.is_empty() && !listing.dir.is_dir() {
+            return;
+        }
+        let mut stale: Vec<PathBuf> = Vec::new();
+        let mut touched: Vec<(WindowId, usize)> = Vec::new();
+        for (wid, w) in self.windows.iter_mut() {
+            for (i, tab) in w.tabs.iter_mut().enumerate() {
+                if tab.nav.custom || tab.nav.dir.as_ref() != Some(&listing.dir) {
+                    continue;
+                }
+                let same = tab.nav.entries.len() == listing.entries.len()
+                    && tab.nav.entries.iter().zip(&listing.entries).all(|(a, b)| a.path == b.path && a.modified == b.modified && a.size == b.size);
+                if same {
+                    continue;
+                }
+                let mut entries = listing.entries.clone();
+                let mut explorer = listing.explorer;
+                if tab.nav.explorer && !explorer {
+                    // the Explorer window was closed: keep the order it gave us
+                    let order: Vec<PathBuf> = tab.nav.entries.iter().map(|e| e.path.clone()).collect();
+                    crate::media::folder::sort_entries(&mut entries, crate::media::folder::SortMode::default(), Some(&order));
+                    explorer = true;
+                }
+                // without a watcher this is where changed files are noticed
+                let old: HashMap<&std::path::Path, _> = tab.nav.entries.iter().map(|e| (e.path.as_path(), (e.modified, e.size))).collect();
+                for e in &entries {
+                    if old.get(e.path.as_path()).is_some_and(|o| *o != (e.modified, e.size)) && !stale.contains(&e.path) {
+                        stale.push(e.path.clone());
+                    }
+                }
+                let before = tab.nav.index;
+                tab.nav.entries = entries;
+                tab.nav.explorer = explorer;
+                if let Some(p) = tab.path.clone() {
+                    tab.nav.set_current(&p);
+                }
+                if i == w.active && before != tab.nav.index {
+                    w.filmstrip_target = tab.nav.index;
+                }
+                touched.push((*wid, i));
+            }
+        }
+        for p in stale {
+            self.sh().loader.invalidate(&p);
+            self.sh().thumbs.invalidate(&p);
+            self.pages.remove(&p);
+            let mut shown = false;
+            for tab in self.windows.values_mut().flat_map(|w| w.tabs.iter_mut()) {
+                if tab.path.as_ref() == Some(&p) && !tab.is_av() && !tab.edit.dirty() {
+                    tab.reload = true;
+                    shown = true;
+                }
+            }
+            if shown {
+                self.sh().loader.request_decode(&p, Stage::Quick, PRIO_CURRENT);
+            }
+        }
+        for (wid, i) in touched {
+            let w = self.windows.get_mut(&wid).unwrap();
+            w.request_redraw();
+            if i == w.active {
+                self.prefetch(wid, i);
+            }
+        }
+    }
+
+    // ------------------------------------------------------- screen
+
+    /// Use the colour profile of the monitor the window is on. `again`: the
+    /// profile may have changed, so read it even for the same monitor.
+    fn check_monitor(&mut self, wid: WindowId, again: bool) {
+        let Some(w) = self.windows.get_mut(&wid) else { return };
+        let name = w.window.current_monitor().and_then(|m| m.name());
+        if name == w.monitor && !again {
+            return;
+        }
+        w.monitor = name.clone();
+        // reading the profile can touch the disk and the driver
+        self.sh().loader.spawn_io(move || {
+            let icc = crate::platform::monitor_icc(name.as_deref().unwrap_or(""));
+            let profile = icc.and_then(|d| crate::color::Profile::from_icc(&d));
+            Some(Msg::MonitorColor { window: wid, profile })
+        });
+    }
+
+    /// Keep the screen on during videos and slideshows.
+    fn update_awake(&mut self) {
+        let mut want = Awake::Normal;
+        for w in self.windows.values() {
+            if w.slideshow.is_some() {
+                want = Awake::Display;
+            } else if let Some(m) = w.tab().media() {
+                let st = m.player.state.lock().unwrap();
+                if st.loaded && !st.paused && !st.eof && !st.ended {
+                    if st.has_video && !st.album_art {
+                        want = Awake::Display;
+                    } else if want == Awake::Normal {
+                        want = Awake::System;
+                    }
+                }
+            }
+        }
+        if want != self.awake {
+            self.awake = want;
+            crate::platform::keep_awake(want);
         }
     }
 
@@ -794,7 +1086,7 @@ impl App {
             let result = base.with_pixels().and_then(|b| crate::edit::apply_ops(&b, &ops)).map(|mut d| {
                 // keep the pixels: the next edit starts from them
                 if let (Some(up), 1) = (&up, d.frames.len()) {
-                    d.gpu = Some(Arc::new(up.upload_image(d.width, d.height, &d.frames[0].rgba, true)));
+                    d.gpu = Some(Arc::new(d.upload(up, 0)));
                 }
                 Arc::new(d)
             });
@@ -928,7 +1220,7 @@ impl App {
                     img.gpu = match &d.gpu {
                         // uploaded by the loader or the edit worker
                         Some(g) if nframes == 1 => Some(clone_gpu(g)),
-                        _ if d.has_pixels() => Some(sh.renderer.upload_image(d.width, d.height, &d.frames[f].rgba, true)),
+                        _ if d.has_pixels() => Some(d.upload(&sh.renderer.up, f)),
                         _ => None,
                     };
                     img.gpu_frame = f;
@@ -995,6 +1287,7 @@ impl App {
         };
         let t_render = Instant::now();
         let sh = self.sh.as_mut().unwrap();
+        sh.renderer.color_managed = self.config.color_managed;
         let Some(w) = self.windows.get_mut(&wid) else { return };
         let status = sh.renderer.render(&mut w.gfx, &w.window, &dl, &mut sh.text, clear);
         let ok = status == crate::gfx::FrameStatus::Presented;
@@ -1011,6 +1304,7 @@ impl App {
                 // smoke test: the app started and drew a frame
                 self.quit = true;
             }
+            crate::logging::crash_test();
         }
         if let Some(p) = self.profiler.as_mut() {
             let now = Instant::now();
@@ -1055,6 +1349,7 @@ fn clone_gpu(g: &Arc<crate::gfx::GpuImage>) -> crate::gfx::GpuImage {
             .iter()
             .map(|t| crate::gfx::texture::Tile { x: t.x, y: t.y, w: t.w, h: t.h, tex: t.tex.clone() })
             .collect(),
+        color: g.color.clone(),
     }
 }
 
@@ -1153,7 +1448,16 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
             }
+            WindowEvent::Moved(_) => {
+                self.check_monitor(wid, false);
+                return;
+            }
             WindowEvent::Focused(f) => {
+                if f {
+                    self.check_monitor(wid, true);
+                    // folders the watcher can't follow (memory cards)
+                    self.relist(crate::platform::is_removable);
+                }
                 let w = self.windows.get_mut(&wid).unwrap();
                 if f {
                     w.update_frame_interval();
@@ -1282,6 +1586,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.process_pending(el);
+        self.update_watcher();
+        self.update_awake();
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         // dropped files batch

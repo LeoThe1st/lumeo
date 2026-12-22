@@ -61,6 +61,27 @@ jobs:
             Get-Content $log
             if (-not (Select-String -Path $log -Pattern 'first frame' -Quiet)) { throw "no frame drawn" }
           }
+      - name: Crash log test
+        shell: pwsh
+        env:
+          LUMEO_MULTI_INSTANCE: '1'
+        run: |
+          foreach ($kind in 'panic', 'native') {
+            $env:LUMEO_TEST_CRASH = $kind
+            $env:LUMEO_CONFIG_DIR = Join-Path $env:RUNNER_TEMP "lumeo-crash-$kind"
+            $p = Start-Process dist/lumeo/lumeo.exe -PassThru
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$kind: did not exit" }
+            $log = Get-Content (Join-Path $env:LUMEO_CONFIG_DIR 'lumeo.log') -Raw
+            Write-Host "--- $kind, exit code $($p.ExitCode)"
+            Write-Host $log
+            $want = if ($kind -eq 'panic') { 'crash test' } else { 'crash: exception 0xc0000005 at lumeo.exe\+0x' }
+            if ($log -notmatch $want) { throw "$kind: not in the log" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumeo-symbols
+          path: target/release/lumeo.pdb
+          retention-days: 90
       - uses: actions/upload-artifact@v4
         with:
           name: lumeo-windows-x64
