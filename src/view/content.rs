@@ -723,9 +723,12 @@ fn media_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
         view.clamp(vw, vh, vp);
         let r = view.image_rect(vw, vh, vp);
         let m = tab.media_mut().unwrap();
-        // render at displayed size, capped at native resolution
-        let tw = r.w().min(vw).round().max(16.0) as u32;
-        let th_ = r.h().min(vh).round().max(16.0) as u32;
+        // Render at displayed size, capped at native resolution. The graphics
+        // card also enlarges, better than stretching the texture would, but
+        // not to more than the window when zoomed in.
+        let cap = if m.player.on_gpu() { (vp.w() / vw).min(vp.h() / vh).max(1.0) } else { 1.0 };
+        let tw = r.w().min(vw * cap).round().max(16.0) as u32;
+        let th_ = r.h().min(vh * cap).round().max(16.0) as u32;
         m.player.set_target_size(tw, th_);
         if let Some(tex) = &m.texture {
             let tex = tex.clone();
@@ -801,8 +804,33 @@ fn media_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
         }
     }
     side_buttons(ui, cx, w, vp);
+    resume_note(ui, w, vp, st.loaded);
     let _ = ViewState::default;
 }
+
+/// "Continued from 12:34" with a way back to the beginning, for some seconds.
+fn resume_note(ui: &mut Ui, w: &mut Win, vp: Rect, loaded: bool) {
+    let Some(m) = w.tab_mut().media_mut() else { return };
+    let Some(from) = m.player.resumed_at.filter(|_| loaded) else { return };
+    let shown = m.resume_note.get_or_insert_with(Instant::now).elapsed();
+    if shown > RESUME_NOTE {
+        m.player.resumed_at = None;
+        return;
+    }
+    let l = ui.layout(&format!("{} {}", t("resume.note"), crate::media::format_time(from)), ui.font(13.0));
+    let b = ui.layout(t("resume.restart"), ui.font(13.0));
+    let (pad, bw, h) = (ui.sp(12.0), b.w + ui.sp(24.0), ui.sp(40.0));
+    let r = Rect::from_xywh(vp.center().x - (l.w + bw + pad * 2.5) / 2.0, vp.y0 + ui.sp(16.0), l.w + bw + pad * 2.5, h);
+    ui.dl.rect(r, Color::BLACK.alpha(0.65), ui.sp(8.0));
+    ui.dl.text_layout(&l, vec2(r.x0 + pad, r.center().y - l.h / 2.0), Color::WHITE.alpha(0.95));
+    let br = Rect::new(r.x1 - bw - pad * 0.5, r.y0 + ui.sp(6.0), r.x1 - pad * 0.5, r.y1 - ui.sp(6.0));
+    if ui.button(br, id("resume.restart"), t("resume.restart"), false).clicked {
+        m.player.seek_abs(0.0, true);
+        m.player.resumed_at = None;
+    }
+}
+
+pub const RESUME_NOTE: Duration = Duration::from_secs(7);
 
 fn audio_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect, st: &crate::media::player::PlayerState) {
     let th = ui.th.clone();

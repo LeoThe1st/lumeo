@@ -89,6 +89,9 @@ fn info_rows(w: &Win) -> Vec<(String, String)> {
                 if st.fps > 0.0 {
                     rows.push(("FPS".into(), format!("{:.3}", st.fps)));
                 }
+                let decoder = if matches!(st.hwdec.as_str(), "" | "no") { t("info.decoder.cpu").into() } else { st.hwdec.clone() };
+                rows.push((t("info.decoder").into(), decoder));
+                rows.push((t("info.output").into(), t(if m.player.on_gpu() { "info.output.gpu" } else { "info.output.memory" }).into()));
             }
             if !st.title.is_empty() {
                 rows.push(("Title".into(), st.title.clone()));

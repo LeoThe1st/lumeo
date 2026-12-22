@@ -39,9 +39,13 @@ pub struct MediaContent {
     pub player: Player,
     pub texture: Option<Arc<crate::gfx::GpuTexture>>,
     pub tex_size: (u32, u32),
+    /// `texture` belongs to mpv.
+    pub shared: bool,
     pub kind: MediaKind,
     pub scrub: Option<f64>,
     pub hover_time: Option<f64>,
+    /// When the note "playback went on from ..." appeared.
+    pub resume_note: Option<Instant>,
 }
 
 pub enum Content {

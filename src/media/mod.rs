@@ -8,6 +8,7 @@ pub mod marks;
 pub mod mpv;
 pub mod player;
 pub mod raw;
+pub mod resume;
 pub mod thumbs;
 pub mod watch;
 

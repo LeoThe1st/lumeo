@@ -77,6 +77,10 @@ pub struct Config {
     pub color_managed: bool,
     /// Show a RAW file and its JPEG as one photo.
     pub pair_raw: bool,
+    /// Go on with long videos where they were left.
+    pub resume: bool,
+    /// Decode and draw videos on the graphics card.
+    pub video_gpu: bool,
     /// Go to the next photo after rating or flagging one.
     pub mark_advance: bool,
     pub recent: Vec<RecentEntry>,
@@ -109,6 +113,8 @@ impl Default for Config {
             smooth_pixels: false,
             color_managed: true,
             pair_raw: true,
+            resume: true,
+            video_gpu: true,
             mark_advance: false,
             recent: Vec::new(),
             pinned: Vec::new(),

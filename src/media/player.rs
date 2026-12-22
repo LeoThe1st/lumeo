@@ -1,13 +1,16 @@
-//! Video/audio playback on top of libmpv's software render API.
+//! Video/audio playback on top of libmpv's render API.
 //!
-//! mpv decodes (with hardware decoding when available) and scales frames to
-//! the size they are displayed at; a render thread writes them into a shared
-//! buffer that the UI thread uploads to a GPU texture.
+//! On Windows mpv decodes and draws on the graphics card, into textures the
+//! UI shows as they are (see `gfx::video`). Where that doesn't work, mpv
+//! scales frames in memory to the size they are displayed at, and the UI
+//! thread uploads them. Either way a render thread does the waiting.
 
 use super::loader::Waker;
 use super::mpv::{self, Handle};
+use crate::gfx::{GpuTexture, Uploader};
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -24,6 +27,10 @@ pub struct PlayerState {
     pub speed: f64,
     pub video_w: u32,
     pub video_h: u32,
+    /// Size before turning, and the turn (degrees, clockwise): phones store
+    /// upright videos lying down.
+    stored: (u32, u32),
+    rotate: i64,
     pub has_video: bool,
     pub album_art: bool,
     pub title: String,
@@ -36,12 +43,53 @@ pub struct PlayerState {
     pub ab_loop: Option<(f64, f64)>,
     pub loop_file: bool,
     pub gain_db: f64,
+    /// Hardware decoder in use; empty or "no" when the processor decodes.
+    pub hwdec: String,
+}
+
+impl PlayerState {
+    fn turn(&mut self) {
+        let (w, h) = self.stored;
+        (self.video_w, self.video_h) = if self.rotate % 180 == 90 { (h, w) } else { (w, h) };
+    }
+}
+
+/// Turn a picture (four bytes per pixel) clockwise; `w` and `h` are its size
+/// before that.
+fn turn_pixels(src: &[u8], w: usize, h: usize, degrees: i64, out: &mut Vec<u8>) {
+    out.resize(w * h * 4, 0);
+    let (src, _) = src.as_chunks::<4>();
+    let (dst, _) = out.as_chunks_mut::<4>();
+    if degrees == 180 {
+        for (d, s) in dst.iter_mut().zip(src[..w * h].iter().rev()) {
+            *d = *s;
+        }
+        return;
+    }
+    // in blocks, to stay within the processor's cache
+    const B: usize = 32;
+    for by in (0..h).step_by(B) {
+        for bx in (0..w).step_by(B) {
+            for y in by..(by + B).min(h) {
+                for x in bx..(bx + B).min(w) {
+                    let (dx, dy) = if degrees == 90 { (h - 1 - y, x) } else { (y, w - 1 - x) };
+                    dst[dy * h + dx] = src[y * w + x];
+                }
+            }
+        }
+    }
+}
+
+pub enum FramePixels {
+    Memory(Vec<u8>),
+    /// Already on the graphics card. Give it back when nothing draws it.
+    Texture(Arc<GpuTexture>),
 }
 
 pub struct VideoFrame {
     pub w: u32,
     pub h: u32,
-    pub data: Vec<u8>,
+    pub px: FramePixels,
     pub serial: u64,
 }
 
@@ -58,10 +106,27 @@ struct RenderReq {
 struct RenderShared {
     req: Mutex<RenderReq>,
     cv: Condvar,
+    /// Frames are drawn on the graphics card.
+    gpu: AtomicBool,
 }
 
-struct Ctx(*mut c_void);
-unsafe impl Send for Ctx {}
+/// How frames are made. Belongs to the render thread.
+enum Output {
+    Memory { ctx: *mut c_void, buf: Vec<u8>, turned: Vec<u8> },
+    #[cfg(windows)]
+    Gpu { ctx: *mut c_void, gpu: crate::gfx::video::VideoGpu },
+}
+unsafe impl Send for Output {}
+
+pub struct Options<'a> {
+    pub volume: f64,
+    pub muted: bool,
+    pub start_paused: bool,
+    /// Go on where the file was left, and remember where it is left now.
+    pub resume: bool,
+    /// Draw on the graphics card through this device.
+    pub gpu: Option<&'a Uploader>,
+}
 
 pub struct Player {
     pub handle: Arc<Handle>,
@@ -69,8 +134,11 @@ pub struct Player {
     render: Arc<RenderShared>,
     render_thread: Option<JoinHandle<()>>,
     event_thread: Option<JoinHandle<()>>,
-    quit_events: Arc<std::sync::atomic::AtomicBool>,
+    quit_events: Arc<AtomicBool>,
     pub path: PathBuf,
+    resume: bool,
+    /// Where playback started, if not at the beginning.
+    pub resumed_at: Option<f64>,
     last_serial: u64,
 }
 
@@ -96,12 +164,14 @@ const OBS_VID: u64 = 12;
 const OBS_SEEKING: u64 = 13;
 const OBS_FPS: u64 = 14;
 const OBS_ALBUMART: u64 = 15;
+const OBS_HWDEC: u64 = 16;
+const OBS_ROTATE: u64 = 17;
 
 impl Player {
-    pub fn open(path: &Path, volume: f64, muted: bool, start_paused: bool, waker: Waker) -> Result<Player, String> {
+    pub fn open(path: &Path, opts: Options, waker: Waker) -> Result<Player, String> {
+        let Options { volume, muted, start_paused, resume, gpu } = opts;
         let handle = Handle::create()?;
         let _ = handle.set_option("vo", "libmpv");
-        let _ = handle.set_option("hwdec", "auto-copy-safe");
         let _ = handle.set_option("keep-open", "yes");
         let _ = handle.set_option("audio-fallback-to-null", "yes");
         let _ = handle.set_option("idle", "yes");
@@ -133,25 +203,15 @@ impl Player {
             (handle.api.request_log_messages)(handle.ptr, lvl.as_ptr());
         }
 
-        let render = Arc::new(RenderShared { req: Mutex::new(RenderReq::default()), cv: Condvar::new() });
-
-        // render context (software)
-        let mut ctx: *mut c_void = std::ptr::null_mut();
-        let api_type = std::ffi::CString::new("sw").unwrap();
-        let mut params = [
-            mpv::mpv_render_param { kind: mpv::RENDER_PARAM_API_TYPE, data: api_type.as_ptr() as *mut c_void },
-            mpv::mpv_render_param { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
-        ];
-        let r = unsafe { (handle.api.render_context_create)(&mut ctx, handle.ptr, params.as_mut_ptr()) };
-        if r < 0 {
-            return Err(format!("mpv render context: {}", handle.err(r)));
-        }
-        unsafe {
-            (handle.api.render_context_set_update_callback)(
-                ctx,
-                Some(on_render_update),
-                Arc::as_ptr(&render) as *mut c_void,
-            )
+        let render = Arc::new(RenderShared { req: Mutex::new(RenderReq::default()), cv: Condvar::new(), gpu: AtomicBool::new(false) });
+        let output = match gpu.map(|up| gpu_output(&handle, &render, up)) {
+            Some(Ok(o)) => o,
+            other => {
+                if let Some(Err(e)) = other {
+                    log::warn!("video on the graphics card: {e}");
+                }
+                memory_output(&handle, &render)?
+            }
         };
 
         let handle = Arc::new(handle);
@@ -173,6 +233,8 @@ impl Player {
             (OBS_SEEKING, "seeking", mpv::FORMAT_FLAG),
             (OBS_FPS, "container-fps", mpv::FORMAT_DOUBLE),
             (OBS_ALBUMART, "current-tracks/video/albumart", mpv::FORMAT_FLAG),
+            (OBS_ROTATE, "current-tracks/video/demux-rotation", mpv::FORMAT_INT64),
+            (OBS_HWDEC, "hwdec-current", mpv::FORMAT_STRING),
         ] {
             handle.observe(id, name, fmt);
         }
@@ -182,26 +244,30 @@ impl Player {
             let render = render.clone();
             let handle = handle.clone();
             let waker = waker.clone();
-            let ctx = Ctx(ctx);
             std::thread::Builder::new()
                 .name("mpv-render".into())
-                .spawn(move || render_loop(handle, ctx, render, waker))
+                .spawn(move || render_loop(handle, output, render, waker))
                 .map_err(|e| e.to_string())?
         };
 
         // event thread
-        let quit_events = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quit_events = Arc::new(AtomicBool::new(false));
         let event_thread = {
             let handle = handle.clone();
             let state = state.clone();
             let waker = waker.clone();
             let quit = quit_events.clone();
+            let remember = resume.then(|| path.to_path_buf());
             std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(handle, state, waker, quit))
+                .spawn(move || event_loop(handle, state, waker, quit, remember))
                 .map_err(|e| e.to_string())?
         };
 
+        let resumed_at = if resume { super::resume::position(path) } else { None };
+        if let Some(t) = resumed_at {
+            let _ = handle.set_str("start", &format!("{t:.3}"));
+        }
         let p = path.to_string_lossy().into_owned();
         handle.command(&["loadfile", &p, "replace"])?;
 
@@ -213,12 +279,30 @@ impl Player {
             event_thread: Some(event_thread),
             quit_events,
             path: path.to_path_buf(),
+            resume,
+            resumed_at,
             last_serial: 0,
         })
     }
 
     pub fn snapshot(&self) -> PlayerState {
         self.state.lock().unwrap().clone()
+    }
+
+    /// Note where playback is, to go on from there next time.
+    pub fn remember(&self) {
+        let st = self.snapshot();
+        // closed before it got to the place it goes on from
+        let started = st.time > 0.0 || self.resumed_at.is_none();
+        if self.resume && st.loaded && st.duration > 0.0 && started {
+            let at = if st.ended || st.eof { st.duration } else { st.time };
+            super::resume::remember(&self.path, at, st.duration);
+        }
+    }
+
+    /// Frames are drawn on the graphics card, so scaling costs next to nothing.
+    pub fn on_gpu(&self) -> bool {
+        self.render.gpu.load(Ordering::Relaxed)
     }
 
     /// Size (physical px) at which frames should be rendered. 0 means native size.
@@ -321,6 +405,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        self.remember();
         {
             let mut r = self.render.req.lock().unwrap();
             r.quit = true;
@@ -337,22 +422,135 @@ impl Drop for Player {
             if let Some(t) = rt {
                 let _ = t.join();
             }
-            quit.store(true, std::sync::atomic::Ordering::SeqCst);
+            quit.store(true, Ordering::SeqCst);
             handle.wakeup();
             if let Some(t) = et {
                 let _ = t.join();
             }
             drop(render);
             drop(handle);
+            super::resume::save();
         });
     }
 }
 
-fn render_loop(handle: Arc<Handle>, ctx: Ctx, shared: Arc<RenderShared>, waker: Waker) {
+fn create_context(handle: &Handle, render: &Arc<RenderShared>, api_type: &std::ffi::CStr, extra: Option<mpv::mpv_render_param>) -> Result<*mut c_void, String> {
+    let end = || mpv::mpv_render_param { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() };
+    let mut params = [
+        mpv::mpv_render_param { kind: mpv::RENDER_PARAM_API_TYPE, data: api_type.as_ptr() as *mut c_void },
+        extra.unwrap_or_else(end),
+        end(),
+    ];
+    let mut ctx: *mut c_void = std::ptr::null_mut();
+    let r = unsafe { (handle.api.render_context_create)(&mut ctx, handle.ptr, params.as_mut_ptr()) };
+    if r < 0 {
+        return Err(format!("mpv render context: {}", handle.err(r)));
+    }
+    unsafe { (handle.api.render_context_set_update_callback)(ctx, Some(on_render_update), Arc::as_ptr(render) as *mut c_void) };
+    Ok(ctx)
+}
+
+fn free_context(handle: &Handle, ctx: *mut c_void) {
+    unsafe {
+        (handle.api.render_context_set_update_callback)(ctx, None, std::ptr::null_mut());
+        (handle.api.render_context_free)(ctx);
+    }
+}
+
+fn memory_output(handle: &Handle, render: &Arc<RenderShared>) -> Result<Output, String> {
+    let _ = handle.set_str("hwdec", "auto-copy-safe");
+    // turning is up to us here: mpv wouldn't, and older ones even crash
+    let _ = handle.set_str("video-rotate", "no");
+    let ctx = create_context(handle, render, c"sw", None)?;
+    render.gpu.store(false, Ordering::Relaxed);
+    Ok(Output::Memory { ctx, buf: Vec::new(), turned: Vec::new() })
+}
+
+#[cfg(windows)]
+fn gpu_output(handle: &Handle, render: &Arc<RenderShared>, up: &Uploader) -> Result<Output, String> {
+    let gpu = crate::gfx::video::VideoGpu::new(up)?;
+    let mut init = mpv::mpv_d3d11_init_params { device: gpu.device_ptr() };
+    let param = mpv::mpv_render_param { kind: mpv::RENDER_PARAM_D3D11_INIT_PARAMS, data: &mut init as *mut _ as *mut c_void };
+    // fails with an older libmpv
+    let ctx = create_context(handle, render, c"d3d11", Some(param))?;
+    let _ = handle.set_str("hwdec", "auto-safe");
+    // the texture already has the shape of the video
+    let _ = handle.set_str("keepaspect", "no");
+    render.gpu.store(true, Ordering::Relaxed);
+    log::info!("video is drawn on the graphics card (Direct3D 11)");
+    Ok(Output::Gpu { ctx, gpu })
+}
+
+#[cfg(not(windows))]
+fn gpu_output(_: &Handle, _: &Arc<RenderShared>, _: &Uploader) -> Result<Output, String> {
+    Err("only on Windows".into())
+}
+
+impl Output {
+    fn ctx(&self) -> *mut c_void {
+        match self {
+            Output::Memory { ctx, .. } => *ctx,
+            #[cfg(windows)]
+            Output::Gpu { ctx, .. } => *ctx,
+        }
+    }
+
+    /// Draw the current frame, `w` x `h` as shown. `Ok(None)`: this one is
+    /// dropped.
+    fn render(&mut self, handle: &Handle, w: u32, h: u32, rotate: i64) -> Result<Option<FramePixels>, String> {
+        let api = handle.api;
+        let end = mpv::mpv_render_param { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() };
+        match self {
+            Output::Memory { ctx, buf, turned } => {
+                let (w, h) = if rotate % 180 == 90 { (h, w) } else { (w, h) };
+                let mut stride = w as usize * 4;
+                buf.resize(stride * h as usize, 0);
+                let mut size: [c_int; 2] = [w as c_int, h as c_int];
+                let mut params = [
+                    mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
+                    mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_FORMAT, data: c"rgb0".as_ptr() as *mut c_void },
+                    mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_STRIDE, data: &mut stride as *mut usize as *mut c_void },
+                    mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
+                    end,
+                ];
+                let r = unsafe { (api.render_context_render)(*ctx, params.as_mut_ptr()) };
+                if r < 0 {
+                    return Err(handle.err(r));
+                }
+                if matches!(rotate, 90 | 180 | 270) {
+                    turn_pixels(buf, w as usize, h as usize, rotate, turned);
+                    return Ok(Some(FramePixels::Memory(std::mem::take(turned))));
+                }
+                Ok(Some(FramePixels::Memory(std::mem::take(buf))))
+            }
+            #[cfg(windows)]
+            Output::Gpu { ctx, gpu } => {
+                let Some((ptr, tex)) = gpu.target(w, h)? else { return Ok(None) };
+                let mut fbo = mpv::mpv_d3d11_fbo { tex: ptr };
+                let mut params = [mpv::mpv_render_param { kind: mpv::RENDER_PARAM_D3D11_FBO, data: &mut fbo as *mut _ as *mut c_void }, end];
+                let r = unsafe { (api.render_context_render)(*ctx, params.as_mut_ptr()) };
+                if r < 0 {
+                    return Err(handle.err(r));
+                }
+                gpu.finish()?;
+                Ok(Some(FramePixels::Texture(tex)))
+            }
+        }
+    }
+
+    /// Use the memory of a frame nobody has looked at.
+    fn recycle(&mut self, old: FramePixels) {
+        if let (Output::Memory { buf, turned, .. }, FramePixels::Memory(data)) = (self, old) {
+            *(if buf.capacity() == 0 { buf } else { turned }) = data;
+        }
+    }
+}
+
+fn render_loop(handle: Arc<Handle>, mut out: Output, shared: Arc<RenderShared>, waker: Waker) {
     let api = handle.api;
-    let ctx = ctx.0;
-    let fmt = std::ffi::CString::new("rgb0").unwrap();
-    let mut buf: Vec<u8> = Vec::new();
+    let mut failed = 0;
+    // for tests: the graphics card gives up after a while
+    let mut give_up = std::env::var("LUMEO_TEST_VIDEO").is_ok_and(|v| v == "fail").then_some(10);
     loop {
         let (target, resized) = {
             let mut r = shared.req.lock().unwrap();
@@ -367,17 +565,22 @@ fn render_loop(handle: Arc<Handle>, ctx: Ctx, shared: Arc<RenderShared>, waker: 
             r.resized = false;
             (r.target, resized)
         };
-        let flags = unsafe { (api.render_context_update)(ctx) };
+        let flags = unsafe { (api.render_context_update)(out.ctx()) };
         if flags & mpv::RENDER_UPDATE_FRAME == 0 && !resized {
             continue;
         }
-        let dw = handle.get_i64("dwidth").unwrap_or(0) as u32;
-        let dh = handle.get_i64("dheight").unwrap_or(0) as u32;
+        let mut dw = handle.get_i64("dwidth").unwrap_or(0) as u32;
+        let mut dh = handle.get_i64("dheight").unwrap_or(0) as u32;
+        let rotate = handle.get_i64("current-tracks/video/demux-rotation").unwrap_or(0).rem_euclid(360);
+        if rotate % 180 == 90 {
+            std::mem::swap(&mut dw, &mut dh);
+        }
         if dw == 0 || dh == 0 {
             continue;
         }
+        let gpu = shared.gpu.load(Ordering::Relaxed);
         let (mut w, mut h) = target;
-        if w == 0 || h == 0 || w >= dw || h >= dh {
+        if w == 0 || h == 0 || !gpu && (w >= dw || h >= dh) {
             w = dw;
             h = dh;
         } else {
@@ -386,44 +589,59 @@ fn render_loop(handle: Arc<Handle>, ctx: Ctx, shared: Arc<RenderShared>, waker: 
             w = ((dw as f64 * s).round() as u32).max(2);
             h = ((dh as f64 * s).round() as u32).max(2);
         }
-        let stride = w as usize * 4;
-        buf.resize(stride * h as usize, 0);
-        let mut size: [c_int; 2] = [w as c_int, h as c_int];
-        let mut stride_v: usize = stride;
-        let mut params = [
-            mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
-            mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
-            mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
-            mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
-            mpv::mpv_render_param { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
-        ];
-        let r = unsafe { (api.render_context_render)(ctx, params.as_mut_ptr()) };
-        if r < 0 {
-            log::warn!("mpv render: {}", handle.err(r));
-            continue;
+        let mut result = out.render(&handle, w, h, rotate);
+        if gpu && give_up.as_mut().is_some_and(|n| { *n -= 1; *n < 0 }) {
+            result = Err("test".into());
         }
+        let px = match result {
+            Ok(Some(px)) => {
+                failed = 0;
+                px
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                failed += 1;
+                if failed <= 3 {
+                    log::warn!("mpv render: {e}");
+                }
+                if gpu && failed >= 3 {
+                    // the driver crashed or was updated: go on without it
+                    log::warn!("video goes on without the graphics card");
+                    let vid = handle.get_str("vid").unwrap_or_else(|| "auto".into());
+                    let _ = handle.set_str("vid", "no");
+                    free_context(&handle, out.ctx());
+                    match memory_output(&handle, &shared) {
+                        Ok(o) => out = o,
+                        Err(e) => {
+                            log::error!("video: {e}");
+                            return;
+                        }
+                    }
+                    let _ = handle.set_str("vid", &vid);
+                    failed = 0;
+                }
+                continue;
+            }
+        };
         {
             let mut req = shared.req.lock().unwrap();
             req.serial += 1;
             let serial = req.serial;
-            let data = std::mem::take(&mut buf);
-            if let Some(old) = req.frame.replace(VideoFrame { w, h, data, serial }) {
-                buf = old.data; // recycle allocation
+            if let Some(old) = req.frame.replace(VideoFrame { w, h, px, serial }) {
+                out.recycle(old.px);
             }
         }
-        unsafe { (api.render_context_report_swap)(ctx) };
+        unsafe { (api.render_context_report_swap)(out.ctx()) };
         waker();
     }
-    unsafe {
-        (api.render_context_set_update_callback)(ctx, None, std::ptr::null_mut());
-        (api.render_context_free)(ctx);
-    }
+    free_context(&handle, out.ctx());
 }
 
-fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker, quit: Arc<std::sync::atomic::AtomicBool>) {
+fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker, quit: Arc<AtomicBool>, remember: Option<PathBuf>) {
     let api = handle.api;
+    let mut noted = 0.0f64;
     loop {
-        if quit.load(std::sync::atomic::Ordering::SeqCst) {
+        if quit.load(Ordering::SeqCst) {
             break;
         }
         let ev = unsafe { &*(api.wait_event)(handle.ptr, 0.5) };
@@ -437,6 +655,10 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
                 let prefix = unsafe { mpv::cstr_to_string(m.prefix) };
                 log::warn!("mpv[{prefix}] {}", text.trim_end());
                 changed = false;
+            }
+            mpv::EVENT_PLAYBACK_RESTART => {
+                // `start` has done its job; a loop goes back to the beginning
+                let _ = handle.set_str("start", "none");
             }
             mpv::EVENT_FILE_LOADED => {
                 let mut info = Vec::new();
@@ -492,6 +714,13 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
                     OBS_TIME => {
                         if let Some(v) = f64v() {
                             st.time = v;
+                            let duration = st.duration;
+                            if let Some(p) = remember.as_ref().filter(|_| (v - noted).abs() >= 5.0 && duration > 0.0) {
+                                drop(st);
+                                noted = v;
+                                super::resume::remember(p, v, duration);
+                                super::resume::save_sometimes();
+                            }
                         }
                     }
                     OBS_DURATION => st.duration = f64v().unwrap_or(0.0),
@@ -507,8 +736,18 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
                     OBS_VOLUME => st.volume = f64v().unwrap_or(st.volume),
                     OBS_MUTE => st.muted = flag().unwrap_or(false),
                     OBS_SPEED => st.speed = f64v().unwrap_or(1.0),
-                    OBS_DW => st.video_w = i64v().unwrap_or(0) as u32,
-                    OBS_DH => st.video_h = i64v().unwrap_or(0) as u32,
+                    OBS_DW => {
+                        st.stored.0 = i64v().unwrap_or(0) as u32;
+                        st.turn();
+                    }
+                    OBS_DH => {
+                        st.stored.1 = i64v().unwrap_or(0) as u32;
+                        st.turn();
+                    }
+                    OBS_ROTATE => {
+                        st.rotate = i64v().unwrap_or(0);
+                        st.turn();
+                    }
                     OBS_TITLE => st.title = strv().unwrap_or_default(),
                     OBS_VID => {
                         let v = strv().unwrap_or_default();
@@ -516,6 +755,7 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
                     }
                     OBS_SEEKING => st.seeking = flag().unwrap_or(false),
                     OBS_FPS => st.fps = f64v().unwrap_or(0.0),
+                    OBS_HWDEC => st.hwdec = strv().unwrap_or_default(),
                     OBS_ALBUMART => st.album_art = flag().unwrap_or(false),
                     OBS_METADATA => {
                         drop(st);
@@ -538,5 +778,25 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
         if changed {
             waker();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_pictures() {
+        // 1 2 3
+        // 4 5 6
+        let src: Vec<u8> = (1..=6u8).flat_map(|v| [v; 4]).collect();
+        let turn = |d| {
+            let mut out = Vec::new();
+            turn_pixels(&src, 3, 2, d, &mut out);
+            out.chunks(4).map(|p| p[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(turn(90), [4, 1, 5, 2, 6, 3]);
+        assert_eq!(turn(180), [6, 5, 4, 3, 2, 1]);
+        assert_eq!(turn(270), [3, 6, 2, 5, 1, 4]);
     }
 }

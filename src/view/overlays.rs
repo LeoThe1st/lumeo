@@ -456,6 +456,12 @@ fn settings(ui: &mut Ui, cx: &mut Cx, area: Rect, scroll: &mut f32) -> bool {
     y += rh;
     changed |= ui.toggle(full(y), id("set.loop"), &mut c.loop_video, t("settings.loop"));
     y += rh;
+    changed |= ui.toggle(full(y), id("set.resume"), &mut c.resume, t("settings.resume"));
+    y += rh;
+    if cfg!(windows) {
+        changed |= ui.toggle(full(y), id("set.video_gpu"), &mut c.video_gpu, t("settings.video_gpu"));
+        y += rh;
+    }
     label(ui, y, t("settings.mpv"));
     let (txt, col) = match crate::media::mpv::api() {
         Ok(_) => (t("settings.mpv.ok").to_string(), th.text_dim),

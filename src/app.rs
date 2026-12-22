@@ -9,7 +9,7 @@ use crate::i18n::{t, tf};
 use crate::media::decode::Stage;
 use crate::media::folder::{Navigator, SortKey};
 use crate::media::loader::{Loader, Msg, PRIO_CURRENT, PRIO_FULL, PRIO_PREFETCH};
-use crate::media::player::Player;
+use crate::media::player::{FramePixels, Options, Player};
 use crate::media::thumbs::Thumbs;
 use crate::media::watch::{Changes, FolderWatcher};
 use crate::platform::Awake;
@@ -432,6 +432,9 @@ impl App {
         let muted = self.config.muted;
         let autoplay = self.config.autoplay_video;
         let loop_video = self.config.loop_video;
+        // a looped clip has no place to go on from
+        let resume = self.config.resume && !loop_video && kind == Some(MediaKind::Video);
+        let gpu = (cfg!(windows) && self.config.video_gpu).then(|| self.sh().renderer.up.clone());
         let sort = self.config.sort;
         let pairs = self.config.pair_raw;
         let waker = self.sh().loader.waker.clone();
@@ -473,7 +476,7 @@ impl App {
                     tab.content = Content::Error(t("error.mpv").to_string());
                 } else {
                     let start_paused = !autoplay && k == MediaKind::Video;
-                    match Player::open(&path, volume, muted, start_paused, waker) {
+                    match Player::open(&path, Options { volume, muted, start_paused, resume, gpu: gpu.as_ref() }, waker) {
                         Ok(p) => {
                             if loop_video && k == MediaKind::Video {
                                 p.set_loop(true);
@@ -482,9 +485,11 @@ impl App {
                                 player: p,
                                 texture: None,
                                 tex_size: (0, 0),
+                                shared: false,
                                 kind: k,
                                 scrub: None,
                                 hover_time: None,
+                                resume_note: None,
                             }));
                         }
                         Err(e) => tab.content = Content::Error(e),
@@ -1306,12 +1311,32 @@ impl App {
             }
             Content::Media(m) => {
                 if let Some(f) = m.player.take_frame() {
-                    if m.texture.as_ref().is_some_and(|t| t.width == f.w && t.height == f.h) {
-                        sh.renderer.write_texture(m.texture.as_ref().unwrap(), &f.data, f.w * 4, 0, 0, f.w, f.h);
-                    } else {
-                        m.texture = Some(sh.renderer.upload_texture(f.w, f.h, &f.data, false));
+                    match f.px {
+                        FramePixels::Texture(tex) => {
+                            m.shared = true;
+                            // mpv may draw into the old one when the frames
+                            // that show it are done
+                            if let Some(old) = m.texture.replace(tex) {
+                                sh.renderer.queue.on_submitted_work_done(move || drop(old));
+                            }
+                        }
+                        FramePixels::Memory(data) => match &m.texture {
+                            // never write into a texture that belongs to mpv
+                            Some(t) if !m.shared && (t.width, t.height) == (f.w, f.h) => {
+                                sh.renderer.write_texture(t, &data, f.w * 4, 0, 0, f.w, f.h);
+                            }
+                            _ => {
+                                m.texture = Some(sh.renderer.upload_texture(f.w, f.h, &data, false));
+                                m.shared = false;
+                            }
+                        },
                     }
                     m.tex_size = (f.w, f.h);
+                }
+                // take the note away in time, also while paused
+                if let Some(t0) = m.resume_note.filter(|_| m.player.resumed_at.is_some()) {
+                    let end = t0 + crate::view::content::RESUME_NOTE + Duration::from_millis(20);
+                    next_wake = Some(next_wake.map_or(end, |n| n.min(end)));
                 }
             }
             Content::Loading => {
@@ -1729,6 +1754,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         self.config.save();
+        for m in self.windows.values().flat_map(|w| &w.tabs).filter_map(|t| t.media()) {
+            m.player.remember();
+        }
+        crate::media::resume::save();
     }
 }
 

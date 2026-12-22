@@ -101,6 +101,11 @@ impl Uploader {
             usage,
             view_formats: &[],
         });
+        self.wrap_texture(texture, w.max(1), h.max(1), mip_level_count)
+    }
+
+    /// Make a texture drawable.
+    pub(crate) fn wrap_texture(&self, texture: wgpu::Texture, width: u32, height: u32, mips: u32) -> Arc<GpuTexture> {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mk = |sampler: &wgpu::Sampler| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -117,9 +122,9 @@ impl Uploader {
             bind_linear: mk(&self.sampler_linear),
             bind_nearest: mk(&self.sampler_nearest),
             texture,
-            width: w.max(1),
-            height: h.max(1),
-            mips: mip_level_count,
+            width,
+            height,
+            mips,
         })
     }
 

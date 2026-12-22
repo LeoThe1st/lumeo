@@ -38,6 +38,8 @@ pub const RENDER_PARAM_SW_SIZE: c_int = 17;
 pub const RENDER_PARAM_SW_FORMAT: c_int = 18;
 pub const RENDER_PARAM_SW_STRIDE: c_int = 19;
 pub const RENDER_PARAM_SW_POINTER: c_int = 20;
+pub const RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
+pub const RENDER_PARAM_D3D11_FBO: c_int = 22;
 pub const RENDER_UPDATE_FRAME: u64 = 1;
 
 #[repr(C)]
@@ -70,6 +72,18 @@ pub struct mpv_event_log_message {
     pub level: *const c_char,
     pub text: *const c_char,
     pub log_level: c_int,
+}
+
+/// `ID3D11Device*`
+#[repr(C)]
+pub struct mpv_d3d11_init_params {
+    pub device: *mut c_void,
+}
+
+/// `ID3D11Texture2D*`
+#[repr(C)]
+pub struct mpv_d3d11_fbo {
+    pub tex: *mut c_void,
 }
 
 #[repr(C)]

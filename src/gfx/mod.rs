@@ -4,6 +4,8 @@
 pub mod draw;
 pub mod text;
 pub mod texture;
+#[cfg(windows)]
+pub mod video;
 
 pub use draw::{Adjust, DrawList};
 
