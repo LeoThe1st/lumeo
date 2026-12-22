@@ -75,6 +75,10 @@ pub struct Config {
     pub reading_cover_single: bool,
     pub smooth_pixels: bool,
     pub color_managed: bool,
+    /// Show a RAW file and its JPEG as one photo.
+    pub pair_raw: bool,
+    /// Go to the next photo after rating or flagging one.
+    pub mark_advance: bool,
     pub recent: Vec<RecentEntry>,
     pub pinned: Vec<PathBuf>,
     pub window: Option<WindowGeom>,
@@ -104,6 +108,8 @@ impl Default for Config {
             reading_cover_single: true,
             smooth_pixels: false,
             color_managed: true,
+            pair_raw: true,
+            mark_advance: false,
             recent: Vec::new(),
             pinned: Vec::new(),
             window: None,

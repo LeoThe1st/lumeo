@@ -92,12 +92,23 @@ pub struct GalleryState {
     pub folder: Option<PathBuf>,
     pub query: String,
     pub scroll: f32,
-    pub items: Vec<PathBuf>,
+    /// The files, with pairs joined and the filter applied.
+    pub nav: crate::media::folder::Navigator,
     pub subfolders: Vec<PathBuf>,
     pub loading: bool,
     pub key: String,
     /// Highlighted item: a click selects, a double click or Enter opens.
     pub selected: Option<PathBuf>,
+    /// Several photos picked with Ctrl+click, to rate or compare them.
+    pub picked: Vec<PathBuf>,
+}
+
+/// The histogram on screen and what it was made from.
+#[derive(Default)]
+pub struct HistogramState {
+    pub key: u64,
+    pub data: Option<crate::media::histogram::Histogram>,
+    pub busy: bool,
 }
 
 pub struct ShortcutsState {
@@ -189,6 +200,12 @@ pub struct Win {
     pub hidden: bool,
     /// Monitor whose colour profile is in use (see App::check_monitor).
     pub monitor: Option<String>,
+    pub compare: Option<crate::photo::Compare>,
+    /// Show clipped highlights and shadows.
+    pub clipping: bool,
+    pub histogram: HistogramState,
+    /// When a rating was changed: it is shown over the photo for a moment.
+    pub mark_shown: Option<(Instant, crate::media::marks::Mark)>,
 }
 
 impl Win {
@@ -228,6 +245,21 @@ impl Win {
             frame_now: true,
             hidden: false,
             monitor: None,
+            compare: None,
+            clipping: false,
+            histogram: Default::default(),
+            mark_shown: None,
+        }
+    }
+
+    /// A compared photo is gone.
+    pub fn drop_compared(&mut self, p: &std::path::Path) {
+        if let Some(c) = &mut self.compare {
+            c.shots.retain(|s| s.path != p);
+            c.active = c.active.min(c.shots.len().saturating_sub(1));
+            if c.shots.len() < 2 {
+                self.compare = None;
+            }
         }
     }
 

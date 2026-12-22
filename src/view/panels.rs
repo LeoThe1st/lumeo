@@ -1,6 +1,7 @@
 //! Right-side panels: file information and colour/tone adjustments.
 
 use super::Cx;
+use crate::commands::Command;
 use crate::edit::{EditOp, IDENTITY_CURVE};
 use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::gfx::Adjust;
@@ -126,8 +127,111 @@ pub fn format_system_time(t: std::time::SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
 }
 
-fn info_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect, hovered: bool) {
+/// Bring the histogram up to date with the open photo and its corrections.
+/// The old one stays on screen until the new one is ready.
+fn refresh_histogram(cx: &mut Cx, w: &mut Win) {
+    use std::hash::{Hash, Hasher};
+    let Some(img) = w.tab().image() else {
+        w.histogram = Default::default();
+        return;
+    };
+    let samples = img.display.samples.clone();
+    let (adj, curve) = w.tab().edit.adjust();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::sync::Arc::as_ptr(&samples).hash(&mut h);
+    w.tab().path.hash(&mut h);
+    for v in [adj.exposure, adj.contrast, adj.saturation, adj.gamma, adj.temperature, adj.tint, adj.highlights, adj.shadows] {
+        v.to_bits().hash(&mut h);
+    }
+    curve.iter().for_each(|p| (p.0.to_bits(), p.1.to_bits()).hash(&mut h));
+    let key = h.finish();
+    let st = &mut w.histogram;
+    if st.busy || (st.key == key && st.data.is_some()) {
+        return;
+    }
+    st.busy = true;
+    let window = cx.wid;
+    cx.loader.spawn_io(move || {
+        let data = crate::media::histogram::compute(&samples, &adj, &curve);
+        Some(crate::media::loader::Msg::Histogram { window, key, data })
+    });
+}
+
+fn draw_histogram(ui: &mut Ui, w: &Win, r: Rect) {
+    let Some(h) = &w.histogram.data else { return };
+    let r = r.round();
+    let c = [Color::rgb(0.86, 0.26, 0.24), Color::rgb(0.25, 0.70, 0.32), Color::rgb(0.26, 0.45, 0.95)];
+    let n = r.w().max(1.0) as usize;
+    for px in 0..n {
+        let from = px * 256 / n;
+        let to = ((px + 1) * 256).div_ceil(n).clamp(from + 1, 256);
+        let top = |k: usize| h.bins[k][from..to].iter().copied().fold(0.0, f32::max);
+        // where the channels overlap the colours add up to grey
+        let mut v = [(top(0), c[0]), (top(1), c[1]), (top(2), c[2])];
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let two = Color::rgb((v[1].1.r + v[2].1.r) * 0.75, (v[1].1.g + v[2].1.g) * 0.75, (v[1].1.b + v[2].1.b) * 0.75);
+        let mut y1 = r.y1;
+        for (h, col) in [(v[0].0, Color::rgb(0.62, 0.62, 0.64)), (v[1].0, two), (v[2].0, v[2].1)] {
+            let y0 = (r.y1 - h * r.h()).round();
+            if y0 < y1 {
+                let x = r.x0 + px as f32;
+                ui.dl.rect(Rect::new(x, y0, x + 1.0, y1), col.alpha(0.85), 0.0);
+                y1 = y0;
+            }
+        }
+    }
+}
+
+/// Shares of crushed and blown pixels; a click shows where they are.
+fn clipping_row(ui: &mut Ui, cx: &mut Cx, w: &Win, r: Rect) {
     let th = ui.th.clone();
+    let Some(h) = &w.histogram.data else { return };
+    let sides = [(h.crushed, "histogram.shadows", Color::rgb(0.35, 0.55, 1.0), Align::Start), (h.blown, "histogram.highlights", super::marks::RED, Align::End)];
+    for (i, (share, key, col, align)) in sides.into_iter().enumerate() {
+        let pc = share * 100.0;
+        let text = if pc > 0.0 && pc < 0.1 { format!("{} <0.1%", t(key)) } else { format!("{} {pc:.1}%", t(key)) };
+        let l = ui.layout(&text, ui.font(11.5));
+        let x = if align == Align::Start { r.x0 } else { r.x1 - l.w - ui.sp(12.0) };
+        let br = Rect::from_xywh(x, r.y0, l.w + ui.sp(12.0), r.h());
+        let resp = ui.interact(br, id(("hist.clip", i)));
+        if w.clipping {
+            ui.dl.rect(br, th.accent.alpha(0.18), ui.sp(5.0));
+        } else if resp.hovered {
+            ui.dl.rect(br, th.hover, ui.sp(5.0));
+        }
+        ui.text_in(br, &text, ui.font(11.5), if pc >= 0.05 { col } else { th.text_faint }, Align::Center);
+        ui.tooltip(&resp, &cx.tip(t("histogram.tip"), Command::Clipping));
+        if resp.clicked {
+            cx.cmd(Command::Clipping);
+        }
+    }
+}
+
+/// Histogram with the clipping row under it. Returns the rest of `r`.
+fn histogram(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) -> Rect {
+    let th = ui.th.clone();
+    refresh_histogram(cx, w);
+    let (top, rest) = r.split_top(ui.sp(122.0));
+    let inner = top.shrink2(ui.sp(16.0), ui.sp(2.0));
+    let (hr, row) = inner.split_top(ui.sp(88.0));
+    ui.dl.rect_border(hr, th.canvas.alpha(0.6), ui.sp(6.0), 1.0, th.border);
+    draw_histogram(ui, w, hr.shrink(ui.sp(4.0)));
+    clipping_row(ui, cx, w, Rect::from_xywh(row.x0, row.y0 + ui.sp(4.0), row.w(), ui.sp(20.0)));
+    rest
+}
+
+fn info_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, mut r: Rect, hovered: bool) {
+    let th = ui.th.clone();
+    if w.tab().image().is_some() && r.h() > ui.sp(260.0) {
+        r = histogram(ui, cx, w, r);
+    }
+    if let Some(p) = w.tab().path.clone().filter(|p| crate::media::marks::supported(p)) {
+        let (row, rest) = r.split_top(ui.sp(34.0));
+        r = rest;
+        if let Some(c) = super::marks::bar(ui, cx, row.x0 + ui.sp(13.0), row.center().y, ("info.mark", 0), super::marks::current(cx, w, &p), false) {
+            cx.run(move |app, wid| app.mark_selected(wid, c));
+        }
+    }
     let rows = info_rows(w);
     let pad = ui.sp(16.0);
     let inner = r.shrink2(pad, 0.0);
@@ -202,6 +306,9 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         ui.text_in(r.shrink(ui.sp(16.0)), t("edit.adjustHdrOnly"), ui.font(12.5), th.text_dim, Align::Start);
         return;
     }
+    // in a low window the histogram goes next to the curve or behind it
+    let roomy = r.h() > ui.sp(680.0);
+    let r = if roomy { histogram(ui, cx, w, r) } else { r };
     let pad = ui.sp(16.0);
     let inner = r.shrink2(pad, 0.0);
     let mut y = r.y0 + ui.sp(6.0);
@@ -256,6 +363,18 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     y += ui.sp(24.0);
     let side = inner.w().min(r.y1 - y - ui.sp(96.0)).max(ui.sp(60.0));
     let cr = Rect::from_xywh(inner.x0, y, side, side);
+    if !roomy {
+        refresh_histogram(cx, w);
+        let beside = Rect::new(cr.x1 + ui.sp(10.0), cr.y0, inner.x1, cr.y1);
+        if beside.w() > ui.sp(150.0) {
+            let hr = Rect::new(beside.x0, beside.y0, beside.x1, beside.y1 - ui.sp(24.0));
+            ui.dl.rect_border(hr, th.canvas.alpha(0.6), ui.sp(6.0), 1.0, th.border);
+            draw_histogram(ui, w, hr.shrink(ui.sp(3.0)));
+            clipping_row(ui, cx, w, Rect::new(beside.x0, beside.y1 - ui.sp(20.0), beside.x1, beside.y1));
+        } else {
+            draw_histogram(ui, w, cr.shrink(ui.sp(2.0)));
+        }
+    }
     curve_editor(ui, cx, w, cr);
     y = cr.y1 + ui.sp(6.0);
     ui.text_in(Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(18.0)), t("edit.curveHint"), ui.font(11.0), th.text_faint, Align::Start);

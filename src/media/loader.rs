@@ -19,7 +19,12 @@ pub enum Msg {
     Toast { text: String, error: bool },
     ExportProgress { id: u64, progress: f32 },
     ExportDone { id: u64, path: PathBuf, result: Result<(), String> },
-    Gallery { key: String, items: Vec<PathBuf> },
+    Gallery { key: String, items: Vec<super::folder::Entry> },
+    /// Marks read from files; `serial` is from before the reading started.
+    Marks { serial: u64, read: Vec<(PathBuf, super::marks::Mark)> },
+    /// A mark was written: the file's new date and size, or what went wrong.
+    Marked { path: PathBuf, result: Result<Option<super::folder::Entry>, String> },
+    Histogram { window: winit::window::WindowId, key: u64, data: crate::media::histogram::Histogram },
     Search { serial: u64, items: Vec<PathBuf> },
     FolderChanged(super::watch::Changes),
     /// A folder that changed, listed again for every tab that shows it.
@@ -180,6 +185,8 @@ pub struct Loader {
     pub pool: Pool,
     pub io_pool: Pool,
     pub thumb_pool: Pool,
+    /// Reads ratings: a long folder must not hold up listing the next one.
+    pub marks_pool: Pool,
     pub cache: ImageCache,
     /// Set once the GPU exists: decoded still images are uploaded on the
     /// worker that decoded them, off the UI thread.
@@ -206,6 +213,7 @@ impl Loader {
             pool: Pool::new(2, "decode"),
             io_pool: Pool::new(2, "io"),
             thumb_pool: Pool::new((n / 2).clamp(2, 4), "thumb"),
+            marks_pool: Pool::new(1, "marks"),
             cache: ImageCache::new(256 << 20, 640 << 20),
             uploader: None,
             inflight: HashSet::new(),

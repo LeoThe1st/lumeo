@@ -14,7 +14,7 @@ struct Draw {
     uv0: vec2<f32>,
     uv1: vec2<f32>,
     size: vec2<f32>,
-    // x: corner radius, y: opacity, z: flags (1 = opaque, 2 = adjust, 4 = curve, 8 = colour table), w: unused
+    // x: corner radius, y: opacity, z: flags (1 = opaque, 2 = adjust, 4 = curve, 8 = colour table, 16 = show clipping), w: unused
     misc: vec4<f32>,
     // x: exposure (EV), y: contrast, z: saturation, w: gamma
     adj: vec4<f32>,
@@ -106,6 +106,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
     if ((flags & 4u) != 0u) {
         rgb = vec3<f32>(curve_at(rgb.r), curve_at(rgb.g), curve_at(rgb.b));
+    }
+    // judged before the monitor's colours come in: this is what gets saved
+    if ((flags & 16u) != 0u) {
+        if (max(rgb.r, max(rgb.g, rgb.b)) >= 254.5 / 255.0) {
+            return vec4<f32>(0.95, 0.12, 0.12, 1.0) * d.misc.y;
+        }
+        if (max(rgb.r, max(rgb.g, rgb.b)) <= 0.5 / 255.0) {
+            return vec4<f32>(0.15, 0.35, 1.0, 1.0) * d.misc.y;
+        }
     }
     if ((flags & 8u) != 0u) {
         let n = f32(textureDimensions(cube).x);

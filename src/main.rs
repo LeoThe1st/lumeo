@@ -15,6 +15,7 @@ mod icon_art;
 mod instance;
 mod logging;
 mod media;
+mod photo;
 mod platform;
 mod tab;
 mod ui;
@@ -94,6 +95,8 @@ fn main() {
     let mut app = app::App::new(proxy, paths, new_window);
     startup_mark("config");
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run_app(&mut app)));
+    // ratings still waiting to be written
+    media::marks::flush(|_, _| {});
     match run {
         Ok(Ok(())) => log::info!("exit"),
         Ok(Err(e)) => log::error!("event loop: {e}"),

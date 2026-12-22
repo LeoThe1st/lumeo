@@ -139,17 +139,26 @@ pub fn build_cube(src: Option<&Profile>, dst: Option<&Profile>) -> Option<Vec<[f
 /// formats that can't carry a profile.
 pub fn to_srgb(p: &Profile, rgba: &mut [u8]) {
     let srgb = ColorProfile::new_srgb();
-    let tf = match p.inner.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, options()) {
-        Ok(t) => t,
-        Err(e) => {
-            log::warn!("convert {p:?} to sRGB: {e:?}");
-            return;
-        }
-    };
-    let mut row = vec![0u8; 4096 * 4];
-    for chunk in rgba.chunks_mut(4096 * 4) {
+    match p.inner.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, options()) {
+        Ok(t) => convert(rgba, |a, b| t.transform(a, b).is_ok()),
+        Err(e) => log::warn!("convert {p:?} to sRGB: {e:?}"),
+    }
+}
+
+/// The same for 16 bits per channel.
+pub fn to_srgb16(p: &Profile, rgba: &mut [u16]) {
+    let srgb = ColorProfile::new_srgb();
+    match p.inner.create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, options()) {
+        Ok(t) => convert(rgba, |a, b| t.transform(a, b).is_ok()),
+        Err(e) => log::warn!("convert {p:?} to sRGB: {e:?}"),
+    }
+}
+
+fn convert<T: Copy + Default>(px: &mut [T], transform: impl Fn(&[T], &mut [T]) -> bool) {
+    let mut row = vec![T::default(); 4096 * 4];
+    for chunk in px.chunks_mut(4096 * 4) {
         let out = &mut row[..chunk.len()];
-        if tf.transform(chunk, out).is_ok() {
+        if transform(chunk, out) {
             chunk.copy_from_slice(out);
         }
     }

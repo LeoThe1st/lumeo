@@ -2,8 +2,8 @@
 //! live colour adjustments, saving with metadata, and media export via mpv.
 
 use crate::gfx::Adjust;
-use crate::media::decode::{Decoded, Frame, ImageInfo};
-use image::RgbaImage;
+use crate::media::decode::{Decoded, Frame, ImageInfo, Pixels};
+use image::{ImageBuffer, Primitive, Rgba, RgbaImage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -227,45 +227,84 @@ pub fn adjust_pixel(c: [f32; 3], a: &Adjust) -> [f32; 3] {
     [r.clamp(0.0, 1.0).powf(ig), g.clamp(0.0, 1.0).powf(ig), b.clamp(0.0, 1.0).powf(ig)]
 }
 
-pub fn apply_adjust(rgba: &mut [u8], a: &Adjust, curve: Option<&[f32; 256]>) {
-    // Precompute per-channel tables when possible: the adjustment is not separable
-    // (saturation/highlights mix channels) so compute per pixel, in parallel chunks.
-    let identity = a.is_identity();
-    let chunks: Vec<&mut [u8]> = rgba.chunks_mut(4 * 65536).collect();
+/// A colour channel value: 8 or 16 bits.
+pub trait Channel: Primitive + Send + Sync + 'static {
+    fn to_unit(self) -> f32;
+    fn from_unit(v: f32) -> Self;
+}
+impl Channel for u8 {
+    fn to_unit(self) -> f32 {
+        self as f32 / 255.0
+    }
+    fn from_unit(v: f32) -> u8 {
+        (v * 255.0 + 0.5) as u8
+    }
+}
+impl Channel for u16 {
+    fn to_unit(self) -> f32 {
+        self as f32 / 65535.0
+    }
+    fn from_unit(v: f32) -> u16 {
+        (v * 65535.0 + 0.5) as u16
+    }
+}
+
+/// Run `f` over matching parts of `src` and `dst` on all cores. Parts start at
+/// multiples of `unit`.
+pub fn parallel<S: Sync, D: Send>(src: &[S], dst: &mut [D], unit: usize, f: impl Fn(&[S], &mut [D]) + Sync) {
+    let part = part_len(src.len(), unit);
     std::thread::scope(|s| {
-        for chunk in chunks {
+        for (a, b) in src.chunks(part).zip(dst.chunks_mut(part)) {
+            s.spawn(|| f(a, b));
+        }
+    });
+}
+
+fn part_len(len: usize, unit: usize) -> usize {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (len / unit).div_ceil(threads).max(4096) * unit
+}
+
+/// Adjustment and tone curve for one pixel, 0..=1 per channel.
+pub fn correct(c: [f32; 3], a: &Adjust, curve: Option<&[f32; 256]>) -> [f32; 3] {
+    let c = if a.is_identity() { c } else { adjust_pixel(c, a) };
+    let Some(lut) = curve else { return c };
+    c.map(|v| {
+        let x = v.clamp(0.0, 1.0) * 255.0;
+        let i0 = x.floor() as usize;
+        let i1 = (i0 + 1).min(255);
+        lut[i0] + (lut[i1] - lut[i0]) * (x - i0 as f32)
+    })
+}
+
+pub fn apply_adjust<T: Channel>(rgba: &mut [T], a: &Adjust, curve: Option<&[f32; 256]>) {
+    let part = part_len(rgba.len(), 4);
+    std::thread::scope(|s| {
+        for chunk in rgba.chunks_mut(part) {
             s.spawn(move || {
                 for p in chunk.chunks_exact_mut(4) {
-                    let mut c = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
-                    if !identity {
-                        c = adjust_pixel(c, a);
+                    let c = correct([p[0].to_unit(), p[1].to_unit(), p[2].to_unit()], a, curve);
+                    for k in 0..3 {
+                        p[k] = T::from_unit(c[k]);
                     }
-                    if let Some(lut) = curve {
-                        let f = |v: f32| {
-                            let x = v.clamp(0.0, 1.0) * 255.0;
-                            let i0 = x.floor() as usize;
-                            let i1 = (i0 + 1).min(255);
-                            let t = x - i0 as f32;
-                            lut[i0] + (lut[i1] - lut[i0]) * t
-                        };
-                        c = [f(c[0]), f(c[1]), f(c[2])];
-                    }
-                    p[0] = (c[0] * 255.0 + 0.5) as u8;
-                    p[1] = (c[1] * 255.0 + 0.5) as u8;
-                    p[2] = (c[2] * 255.0 + 0.5) as u8;
                 }
             });
         }
     });
 }
 
-fn rotate_free(img: &RgbaImage, deg: f32) -> RgbaImage {
+type Buffer<T> = ImageBuffer<Rgba<T>, Vec<T>>;
+
+fn rotate_free<T: Channel>(img: &Buffer<T>, deg: f32) -> Buffer<T>
+where
+    Rgba<T>: image::Pixel<Subpixel = T>,
+{
     let (w, h) = (img.width() as f32, img.height() as f32);
     let a = deg.to_radians();
     let (s, c) = a.sin_cos();
     let nw = (w * c.abs() + h * s.abs()).ceil() as u32;
     let nh = (w * s.abs() + h * c.abs()).ceil() as u32;
-    let mut out = RgbaImage::new(nw.max(1), nh.max(1));
+    let mut out = Buffer::<T>::new(nw.max(1), nh.max(1));
     let (cx, cy) = (w / 2.0, h / 2.0);
     let (ncx, ncy) = (nw as f32 / 2.0, nh as f32 / 2.0);
     for (x, y, px) in out.enumerate_pixels_mut() {
@@ -286,26 +325,25 @@ fn rotate_free(img: &RgbaImage, deg: f32) -> RgbaImage {
             let yi = y0 as i64 + oy;
             if xi >= 0 && yi >= 0 && (xi as u32) < img.width() && (yi as u32) < img.height() {
                 let p = img.get_pixel(xi as u32, yi as u32).0;
-                let al = p[3] as f32 / 255.0;
+                let al = p[3].to_unit();
                 for k in 0..3 {
-                    acc[k] += p[k] as f32 * al * wgt;
+                    acc[k] += p[k].to_unit() * al * wgt;
                 }
                 acc[3] += al * wgt;
             }
         }
         if acc[3] > 0.0 {
-            *px = image::Rgba([
-                (acc[0] / acc[3]).round() as u8,
-                (acc[1] / acc[3]).round() as u8,
-                (acc[2] / acc[3]).round() as u8,
-                (acc[3] * 255.0).round() as u8,
-            ]);
+            let c = |v: f32| T::from_unit((v / acc[3]).min(1.0));
+            *px = Rgba([c(acc[0]), c(acc[1]), c(acc[2]), T::from_unit(acc[3].min(1.0))]);
         }
     }
     out
 }
 
-fn apply_op(img: RgbaImage, op: &EditOp) -> RgbaImage {
+fn apply_op<T: Channel>(img: Buffer<T>, op: &EditOp) -> Buffer<T>
+where
+    Rgba<T>: image::Pixel<Subpixel = T>,
+{
     use image::imageops;
     match op {
         EditOp::Rotate(d) => match d.rem_euclid(4) {
@@ -329,20 +367,28 @@ fn apply_op(img: RgbaImage, op: &EditOp) -> RgbaImage {
     }
 }
 
+fn apply_geometry<T: Channel>(px: &[T], w: u32, h: u32, ops: &[EditOp]) -> Option<(u32, u32, Vec<T>)>
+where
+    Rgba<T>: image::Pixel<Subpixel = T>,
+{
+    let img = Buffer::<T>::from_raw(w, h, px.to_vec())?;
+    let img = ops.iter().filter(|o| o.is_geometric()).fold(img, apply_op);
+    Some((img.width(), img.height(), img.into_raw()))
+}
+
 /// Apply geometric ops to every frame of `src`.
 pub fn apply_ops(src: &Decoded, ops: &[EditOp]) -> Result<Decoded, String> {
     let mut frames = Vec::with_capacity(src.frames.len());
     let (mut w, mut h) = (src.width, src.height);
     for f in &src.frames {
-        let mut img = RgbaImage::from_raw(src.width, src.height, (*f.rgba).clone()).ok_or("bad frame")?;
-        for op in ops {
-            if op.is_geometric() {
-                img = apply_op(img, op);
-            }
-        }
-        w = img.width();
-        h = img.height();
-        frames.push(Frame { rgba: Arc::new(img.into_raw()), delay_ms: f.delay_ms });
+        let (sw, sh) = (src.width, src.height);
+        let px = match &f.px {
+            Pixels::U8(v) => apply_geometry(v, sw, sh, ops).map(|(nw, nh, v)| (nw, nh, Pixels::U8(Arc::new(v)))),
+            Pixels::U16(v) => apply_geometry(v, sw, sh, ops).map(|(nw, nh, v)| (nw, nh, Pixels::U16(Arc::new(v)))),
+        };
+        let (nw, nh, px) = px.ok_or("bad frame")?;
+        (w, h) = (nw, nh);
+        frames.push(Frame { px, delay_ms: f.delay_ms });
     }
     Ok(Decoded::new(w, h, frames, src.info.clone(), false))
 }
@@ -442,31 +488,64 @@ fn keeps_metadata(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "png" | "webp")
 }
 
+/// Formats that are saved with 16 bits per channel when the picture has them.
+pub fn keeps_depth(ext: &str) -> bool {
+    matches!(ext, "png" | "tif" | "tiff")
+}
+
+/// `px` with the colour correction applied.
+pub fn corrected(px: &Pixels, a: &Adjust, curve: &[(f32, f32)]) -> Pixels {
+    let lut = (!curve_is_identity(curve)).then(|| curve_lut(curve));
+    if a.is_identity() && lut.is_none() {
+        return px.clone();
+    }
+    match px {
+        Pixels::U8(v) => {
+            let mut v = (**v).clone();
+            apply_adjust(&mut v, a, lut.as_ref());
+            Pixels::U8(Arc::new(v))
+        }
+        Pixels::U16(v) => {
+            let mut v = (**v).clone();
+            apply_adjust(&mut v, a, lut.as_ref());
+            Pixels::U16(Arc::new(v))
+        }
+    }
+}
+
 pub fn save_image(mut job: SaveJob) -> Result<(), String> {
     let ext = crate::media::ext_of(&job.path);
     if !can_write(&ext) {
         return Err(format!("can't write .{ext} files"));
     }
     job.image = job.image.with_pixels()?;
-    let lut = if curve_is_identity(&job.curve) { None } else { Some(curve_lut(&job.curve)) };
-    let needs_adjust = !job.adjust.is_identity() || lut.is_some();
     let (w, h) = (job.image.width, job.image.height);
-    let frames: Vec<Vec<u8>> = job
-        .image
-        .frames
-        .iter()
-        .map(|f| {
-            let mut px = (*f.rgba).clone();
-            if needs_adjust {
-                apply_adjust(&mut px, &job.adjust, lut.as_ref());
+    let mut deep: Option<Vec<u16>> = None;
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for f in &job.image.frames {
+        // correct first, then drop to 8 bits if the format needs that
+        let px = corrected(&f.px, &job.adjust, &job.curve);
+        // formats that can't carry the profile get sRGB pixels
+        let to_srgb = job.info.color.as_ref().filter(|_| !keeps_metadata(&ext));
+        match px {
+            Pixels::U16(v) if keeps_depth(&ext) => {
+                let mut v = Arc::unwrap_or_clone(v);
+                if let Some(c) = to_srgb {
+                    crate::color::to_srgb16(c, &mut v);
+                }
+                deep = Some(v);
+                break; // neither format is animated
             }
-            // formats that can't carry the profile get sRGB pixels
-            if let (false, Some(c)) = (keeps_metadata(&ext), &job.info.color) {
-                crate::color::to_srgb(c, &mut px);
+            px => {
+                let mut v = Arc::unwrap_or_clone(px.rgba8());
+                drop(px);
+                if let Some(c) = to_srgb {
+                    crate::color::to_srgb(c, &mut v);
+                }
+                frames.push(v);
             }
-            px
-        })
-        .collect();
+        }
+    }
     let mut out: Vec<u8> = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut out);
     let rgba = || RgbaImage::from_raw(w, h, frames[0].clone()).ok_or_else(|| "bad buffer".to_string());
@@ -498,6 +577,14 @@ pub fn save_image(mut job: SaveJob) -> Result<(), String> {
             let fmt = image::ImageFormat::from_extension(&ext).unwrap();
             let img = image::DynamicImage::ImageRgba8(rgba()?);
             let img = if ext == "ico" { img.thumbnail(256, 256) } else { img };
+            img.write_to(&mut cursor, fmt).map_err(|e| e.to_string())?;
+        }
+        _ if deep.is_some() => {
+            let fmt = image::ImageFormat::from_extension(&ext).ok_or("unknown format")?;
+            let img = Buffer::<u16>::from_raw(w, h, deep.take().unwrap()).ok_or("bad buffer")?;
+            let opaque = img.pixels().all(|p| p.0[3] == u16::MAX);
+            let img = image::DynamicImage::ImageRgba16(img);
+            let img = if opaque { image::DynamicImage::ImageRgb16(img.into_rgb16()) } else { img };
             img.write_to(&mut cursor, fmt).map_err(|e| e.to_string())?;
         }
         _ => {
@@ -685,7 +772,7 @@ mod tests {
         let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
         let info = crate::media::decode::ImageInfo { icc: Some(icc.clone()), ..Default::default() };
         let px = [200u8, 60, 40, 255].repeat(16);
-        let image = Arc::new(Decoded::new(4, 4, vec![Frame { rgba: Arc::new(px), delay_ms: 0 }], info.clone(), false));
+        let image = Arc::new(Decoded::new(4, 4, vec![Frame { px: Pixels::U8(Arc::new(px)), delay_ms: 0 }], info.clone(), false));
         let save = |ext: &str| {
             let path = std::env::temp_dir().join(format!("lumeo-save-{}.{ext}", std::process::id()));
             save_image(SaveJob {
@@ -724,6 +811,27 @@ mod tests {
             assert!(std::fs::metadata(&dst).unwrap().len() > 1000);
             eprintln!("exported {}", dst.display());
         }
+    }
+
+    /// A dark ramp lifted by four stops keeps its steps only in 16 bits.
+    #[test]
+    fn deep_pixels_survive_correction_and_saving() {
+        let ramp: Vec<u16> = (0..1024u16).flat_map(|i| [i * 4, i * 4, i * 4, 0xffff]).collect();
+        let image = Arc::new(Decoded::new(1024, 1, vec![Frame { px: Pixels::U16(Arc::new(ramp)), delay_ms: 0 }], Default::default(), false));
+        let adjust = Adjust { exposure: 4.0, ..Default::default() };
+        for ext in ["png", "tif"] {
+            let path = std::env::temp_dir().join(format!("lumeo-deep-{}.{ext}", std::process::id()));
+            let curve = IDENTITY_CURVE.to_vec();
+            save_image(SaveJob { image: image.clone(), adjust, curve, info: Default::default(), quality: 90, path: path.clone() }).unwrap();
+            let d = crate::media::decode::decode(&path, crate::media::decode::Stage::Full).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let Pixels::U16(v) = &d.frames[0].px else { panic!("{ext} was saved in 8 bits") };
+            let mut levels: Vec<u16> = v.chunks_exact(4).map(|p| p[0]).collect();
+            levels.dedup();
+            assert!(levels.len() > 1000, "{ext}: {} levels", levels.len());
+        }
+        let turned = apply_ops(&image, &[EditOp::Rotate(1), EditOp::FreeRotate(10.0)]).unwrap();
+        assert!(matches!(turned.frames[0].px, Pixels::U16(_)));
     }
 
     #[test]

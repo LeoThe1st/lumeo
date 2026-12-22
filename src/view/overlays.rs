@@ -136,7 +136,23 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
     };
     let fw = ui.sp(260.0).min(top.w() * 0.4);
     let field = Rect::from_xywh(top.x1 - pad - fw - bs - ui.sp(8.0), cy - ui.sp(16.0), fw, ui.sp(32.0));
-    ui.text_in(Rect::new(x, top.y0, field.x0 - ui.sp(10.0), top.y1), &title, ui.font(14.0).bold(), th.text, Align::Start);
+    let mut right = field.x0 - ui.sp(8.0);
+    let fbtn = Rect::from_xywh(right - bs, cy - bs / 2.0, bs, bs);
+    if ui.icon_button_ex(fbtn, id("gal.filter"), Icon::Filter, &cx.tip(t("filter.title"), Command::Filter), th.text, !g.nav.filter.is_none()).clicked {
+        let pos = vec2(fbtn.x0, fbtn.y1 + ui.sp(4.0));
+        cx.run(move |app, wid| super::marks::open_filter_menu(app.windows.get_mut(&wid).unwrap(), Some(pos)));
+    }
+    right = fbtn.x0 - ui.sp(8.0);
+    if g.picked.len() >= 2 {
+        let label = tf("compare.button", &[&g.picked.len().to_string()]);
+        let bw = ui.layout(&label, ui.font(13.0)).w + ui.sp(28.0);
+        let br = Rect::from_xywh(right - bw, cy - bs / 2.0, bw, bs);
+        if ui.button(br, id("gal.compare"), &label, true).clicked {
+            cx.cmd(Command::Compare);
+        }
+        right = br.x0 - ui.sp(8.0);
+    }
+    ui.text_in(Rect::new(x, top.y0, right, top.y1), &title, ui.font(14.0).bold(), th.text, Align::Start);
     let fr = ui.text_field(field, id("gal.query"), &mut g.query, t("gallery.search"));
     let close_r = Rect::from_xywh(top.x1 - pad - bs, cy - bs / 2.0, bs, bs);
     let mut close = ui.icon_button(close_r, id("gal.close"), Icon::Close, t("tip.close")).clicked;
@@ -150,7 +166,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
 
     // grid
     let q = crate::view::palette::Query::parse(&g.query);
-    let items: Vec<PathBuf> = g.items.iter().filter(|p| q.matches(p)).cloned().collect();
+    let items: Vec<&crate::media::folder::Entry> = g.nav.entries.iter().filter(|e| q.matches(&e.path)).collect();
     let subs: Vec<PathBuf> = g.subfolders.iter().filter(|p| q.matches_name(&crate::media::folder::file_name(p))).cloned().collect();
     let cell = ui.sp(168.0);
     let gap = ui.sp(10.0);
@@ -165,7 +181,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
         g.scroll -= ui.inp.wheel.y * if ui.inp.wheel_precise { ui.sp(40.0) } else { ch * 0.6 };
     }
     // keyboard: arrows move the selection, Enter opens it
-    let path_at = |i: usize| -> &PathBuf { if i < subs.len() { &subs[i] } else { &items[i - subs.len()] } };
+    let path_at = |i: usize| -> &PathBuf { if i < subs.len() { &subs[i] } else { &items[i - subs.len()].path } };
     let mut sel_idx = g.selected.as_ref().and_then(|s| (0..n).find(|&i| path_at(i) == s));
     let mut step: i64 = 0;
     let mut enter = fr.submitted;
@@ -196,6 +212,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
         };
         sel_idx = Some(next);
         g.selected = Some(path_at(next).clone());
+        g.picked.clear();
         reveal = true;
     }
     if reveal {
@@ -221,14 +238,35 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
             }
             let cr = Rect::from_xywh(grid_r.x0 + gpad + c as f32 * (cw + gap), grid_r.y0 + gpad + rix as f32 * (ch + gap) - g.scroll, cw, ch);
             let resp = ui.interact(cr.intersect(&grid_r), id(("gal.item", i)));
-            let selected = sel_idx == Some(i);
+            let picked = i >= subs.len() && g.picked.contains(path_at(i));
+            let selected = if g.picked.is_empty() { sel_idx == Some(i) } else { picked };
             if selected {
                 ui.dl.rect_border(cr.expand(ui.sp(4.0)), th.accent.alpha(0.16), ui.sp(8.0), ui.sp(2.0), th.accent);
             } else if resp.hovered {
                 ui.dl.rect(cr.expand(ui.sp(4.0)), th.hover, ui.sp(8.0));
             }
-            if resp.pressed || resp.right_clicked {
+            let several = ui.inp.ctrl() || ui.inp.shift();
+            if resp.pressed && several && i >= subs.len() {
+                // like in Explorer: Ctrl adds one, Shift takes everything between
+                let p = path_at(i).clone();
+                let from = sel_idx.filter(|s| *s >= subs.len()).unwrap_or(i);
+                if ui.inp.shift() {
+                    g.picked = (from.min(i)..=from.max(i)).map(|k| path_at(k).clone()).collect();
+                } else {
+                    if g.picked.is_empty() && from != i {
+                        g.picked.push(path_at(from).clone());
+                    }
+                    match g.picked.iter().position(|x| *x == p) {
+                        Some(k) => {
+                            g.picked.remove(k);
+                        }
+                        None => g.picked.push(p.clone()),
+                    }
+                    g.selected = Some(p);
+                }
+            } else if resp.pressed || resp.right_clicked {
                 g.selected = Some(path_at(i).clone());
+                g.picked.clear();
             }
             let img_r = Rect::new(cr.x0, cr.y0, cr.x1, cr.y1 - ui.sp(26.0));
             let name_r = Rect::new(cr.x0 + ui.sp(2.0), img_r.y1, cr.x1 - ui.sp(2.0), cr.y1);
@@ -242,13 +280,16 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
                     nav_to = Some(Some(p.clone()));
                 }
             } else {
-                let p = &items[i - subs.len()];
+                let e = items[i - subs.len()];
+                let p = &e.path;
+                let mut thumb_r = img_r;
                 ui.dl.rect(img_r, th.raised.alpha(0.35), ui.sp(6.0));
                 match cx.thumbs.get(p, cx.loader) {
                     ThumbState::Ready { tex, w: tw, h: thh } => {
                         let s = (img_r.w() / *tw as f32).min(img_r.h() / *thh as f32);
                         let r2 = Rect::from_center(img_r.center(), *tw as f32 * s, *thh as f32 * s);
                         let tex = tex.clone();
+                        thumb_r = r2;
                         ui.dl.texture(&tex, r2, ui.sp(4.0), 1.0);
                     }
                     ThumbState::Pending => {}
@@ -264,11 +305,12 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
                     ui.dl.rect(br, Color::BLACK.alpha(0.6), ui.sp(4.0));
                     ui.icon(Rect::from_center(br.center(), s * 0.8, s * 0.8), kind_icon(k), Color::WHITE);
                 }
+                super::marks::badges(ui, thumb_r, cx.marks.of(p, e.pair.as_deref()), e.pair.is_some(), 11.0);
                 let name = crate::media::folder::file_name(p);
                 ui.text_in(name_r, &name, ui.font(12.0), if selected { th.accent } else { th.text }, Align::Center);
                 ui.tooltip(&resp, &p.to_string_lossy());
-                if resp.double_clicked {
-                    open = Some((p.clone(), ui.inp.ctrl()));
+                if resp.double_clicked && !several {
+                    open = Some((p.clone(), false));
                 }
                 if resp.middle_clicked {
                     open = Some((p.clone(), true));
@@ -277,7 +319,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
         }
     }
     if n == 0 && !g.loading {
-        ui.text_in(grid_r, t("gallery.empty"), ui.font(14.0), th.text_faint, Align::Center);
+        ui.text_in(grid_r, if g.nav.filter.is_none() { t("gallery.empty") } else { t("filter.nothing") }, ui.font(14.0), th.text_faint, Align::Center);
     }
     if g.loading {
         super::chrome::spinner(ui, grid_r.center(), ui.sp(16.0), th.accent);
@@ -288,8 +330,8 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
         // Enter: the selection, else the first match
         match sel_idx {
             Some(i) if i < subs.len() => nav_to = Some(Some(subs[i].clone())),
-            Some(i) => open = Some((items[i - subs.len()].clone(), ui.inp.ctrl())),
-            None if !items.is_empty() => open = Some((items[0].clone(), ui.inp.ctrl())),
+            Some(i) => open = Some((items[i - subs.len()].path.clone(), ui.inp.ctrl())),
+            None if !items.is_empty() => open = Some((items[0].path.clone(), ui.inp.ctrl())),
             None => {}
         }
     }
@@ -300,8 +342,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
     }
     if let Some((p, new_tab)) = open {
         cx.run(move |app, wid| {
-            app.windows.get_mut(&wid).unwrap().overlay = Overlay::None;
-            app.open_paths(wid, vec![p], if new_tab { OpenTarget::NewTab } else { OpenTarget::Replace });
+            app.open_from_gallery(wid, p, if new_tab { OpenTarget::NewTab } else { OpenTarget::Replace });
         });
         return true;
     }
@@ -392,6 +433,13 @@ fn settings(ui: &mut Ui, cx: &mut Cx, area: Rect, scroll: &mut f32) -> bool {
     changed |= ui.toggle(full(y), id("set.smooth"), &mut c.smooth_pixels, t("settings.smoothPixels"));
     y += rh;
     changed |= ui.toggle(full(y), id("set.color"), &mut c.color_managed, t("settings.colorManaged"));
+    y += rh;
+    if ui.toggle(full(y), id("set.pairs"), &mut c.pair_raw, t("settings.pairRaw")) {
+        changed = true;
+        cx.actions.push(Action::run(|app, _| app.refresh_lists(false)));
+    }
+    y += rh;
+    changed |= ui.toggle(full(y), id("set.advance"), &mut c.mark_advance, t("settings.markAdvance"));
     y += rh;
     label(ui, y, &format!("{} ({:.1} s)", t("settings.slideshow"), c.slideshow_seconds));
     let mut v = c.slideshow_seconds;

@@ -66,6 +66,8 @@ pub struct ImageDraw {
     pub curve: Option<Arc<[f32; 256]>>,
     /// Colour space of the texture (`None` = sRGB).
     pub color: Option<Arc<crate::color::Profile>>,
+    /// Paint blown highlights red and crushed shadows blue.
+    pub clipping: bool,
 }
 
 #[derive(Clone)]
@@ -89,6 +91,8 @@ pub struct DrawList {
     pub images: Vec<ImageDraw>,
     pub texts: Vec<TextDraw>,
     clip_stack: Vec<Rect>,
+    /// Applied to pictures drawn with `gpu_image` while it is set.
+    pub clipping: bool,
 }
 
 const AA: f32 = 1.5;
@@ -266,6 +270,7 @@ impl DrawList {
             adjust: None,
             curve: None,
             color: None,
+            clipping: false,
         });
     }
 
@@ -317,6 +322,7 @@ impl DrawList {
                 adjust,
                 curve: curve.clone(),
                 color: img.color.clone(),
+                clipping: self.clipping,
             });
         }
     }

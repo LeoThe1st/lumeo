@@ -60,6 +60,14 @@ pub enum Icon {
     Raw,
     Speed,
     Window,
+    Star,
+    StarEmpty,
+    /// Picked.
+    Flag,
+    /// Rejected.
+    FlagX,
+    Filter,
+    Compare,
 }
 
 pub fn draw_icon(dl: &mut DrawList, icon: Icon, rect: Rect, color: Color) {
@@ -77,6 +85,41 @@ pub fn draw_icon(dl: &mut DrawList, icon: Icon, rect: Rect, color: Color) {
         dl.rect_border(rr, Color::TRANSPARENT, rad, lw, color);
     };
     match icon {
+        Icon::Star | Icon::StarEmpty => {
+            // outer and inner corners of a five-pointed star
+            let at = |k: i32, rad: f32| {
+                let a = -FRAC_PI_2 + k as f32 * PI / 5.0;
+                p(8.0 + rad * a.cos(), 8.7 + rad * a.sin())
+            };
+            let (outer, inner) = (|k: i32| at(k * 2, 7.6), |k: i32| at(k * 2 + 1, 7.6 * 0.382));
+            if icon == Icon::Star {
+                // each point reaches deep into the middle, so no seams show
+                for k in 0..5 {
+                    dl.tri(outer(k), inner(k + 1), inner(k + 3), color);
+                }
+            } else {
+                for k in 0..5 {
+                    dl.polyline(&[outer(k), inner(k), outer(k + 1)], lw * 0.75, color);
+                }
+            }
+        }
+        Icon::Flag | Icon::FlagX => {
+            dl.line(p(4.0, 2.5), p(4.0, 14.0), lw, color);
+            if icon == Icon::Flag {
+                dl.rect(r(4.0, 2.5, 13.0, 9.5), color, 0.8 * s);
+            } else {
+                outline(dl, r(4.0, 2.5, 13.0, 9.5), 0.8 * s);
+                dl.line(p(6.7, 4.2), p(10.3, 7.8), lw * 0.85, color);
+                dl.line(p(10.3, 4.2), p(6.7, 7.8), lw * 0.85, color);
+            }
+        }
+        Icon::Filter => {
+            dl.polyline(&[p(2.5, 3.0), p(13.5, 3.0), p(9.5, 8.2), p(9.5, 13.5), p(6.5, 11.8), p(6.5, 8.2), p(2.5, 3.0)], lw * 0.9, color)
+        }
+        Icon::Compare => {
+            outline(dl, r(2.0, 3.0, 7.2, 13.0), 1.2 * s);
+            outline(dl, r(8.8, 3.0, 14.0, 13.0), 1.2 * s);
+        }
         Icon::Close => {
             dl.line(p(4.0, 4.0), p(12.0, 12.0), lw, color);
             dl.line(p(12.0, 4.0), p(4.0, 12.0), lw, color);

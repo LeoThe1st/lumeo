@@ -1,6 +1,6 @@
 //! Windows-specific integration via COM / Win32.
 
-use crate::media::decode::{Decoded, Frame, ImageInfo};
+use crate::media::decode::{Decoded, Frame, ImageInfo, Pixels};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -186,7 +186,7 @@ pub fn wic_decode(path: &Path) -> Result<Decoded, String> {
         }
         let rgba = dynimg.into_rgba8();
         let (w2, h2) = rgba.dimensions();
-        Ok(Decoded::new(w2, h2, vec![Frame { rgba: Arc::new(rgba.into_raw()), delay_ms: 0 }], info, false))
+        Ok(Decoded::new(w2, h2, vec![Frame { px: Pixels::U8(Arc::new(rgba.into_raw())), delay_ms: 0 }], info, false))
     }
 }
 

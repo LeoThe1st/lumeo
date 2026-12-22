@@ -2,7 +2,9 @@
 
 pub mod decode;
 pub mod folder;
+pub mod histogram;
 pub mod loader;
+pub mod marks;
 pub mod mpv;
 pub mod player;
 pub mod raw;

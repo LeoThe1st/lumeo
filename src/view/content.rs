@@ -21,6 +21,12 @@ use std::time::{Duration, Instant};
 use winit::window::CursorIcon;
 
 pub fn content(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
+    if w.compare.is_some() {
+        super::compare::compare_view(ui, cx, w, r);
+        if w.compare.is_some() {
+            return;
+        }
+    }
     let th = ui.th.clone();
     if w.reading && w.tab().image().is_some() && w.tab().nav.entries.len() > 0 {
         reading(ui, cx, w, r);
@@ -197,6 +203,15 @@ pub fn open_context_menu(ui: &Ui, cx: &mut Cx, w: &mut Win) {
         }
         items.push(MenuItem::cmd(t("edit.saveAs"), k(Command::SaveAs), None, Command::SaveAs));
         items.push(MenuItem::Separator);
+        if tab.nav.entries.iter().filter(|e| e.kind.is_image()).count() > 1 {
+            items.push(MenuItem::cmd(crate::i18n::command_name(Command::Compare), k(Command::Compare), Some(Icon::Compare), Command::Compare));
+        }
+        if let Some(p) = tab.nav.current().and_then(|e| e.pair.as_ref()) {
+            let raw = crate::media::kind_of(p) == Some(MediaKind::Raw);
+            let label = if raw { t("ctx.showRaw") } else { t("ctx.showJpeg") };
+            items.push(MenuItem::cmd(label, k(Command::SwitchPair), Some(Icon::Raw), Command::SwitchPair));
+        }
+        items.push(MenuItem::Separator);
     } else if tab.is_av() {
         if tab.media().is_some_and(|m| m.kind == MediaKind::Video) {
             items.push(MenuItem::cmd(t("ctx.saveFrame"), k(Command::SaveFrame), Some(Icon::Camera), Command::SaveFrame));
@@ -235,6 +250,7 @@ pub fn open_context_menu(ui: &Ui, cx: &mut Cx, w: &mut Win) {
 
 fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     let th = ui.th.clone();
+    let clipping = w.clipping;
     let tab = w.tab_mut();
     let Some((iw, ih)) = tab.display_size() else { return };
     tab.view.clamp(iw, ih, vp);
@@ -268,7 +284,9 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
             }
             None => (ir.min(), vec2(ir.w(), 0.0), vec2(0.0, ir.h())),
         };
+        ui.dl.clipping = clipping;
         ui.dl.gpu_image(g, origin, ax, ay, None, nearest, !has_alpha, adjust, curve_lut, 1.0);
+        ui.dl.clipping = false;
     }
     if busy || (preview && w.tab().kind == Some(MediaKind::Raw)) {
         // small badge: working / developing RAW
@@ -493,6 +511,7 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     if animated {
         ui.st.wants_redraw |= false;
     }
+    super::marks::flash(ui, w, vp);
     side_buttons(ui, cx, w, vp);
 }
 

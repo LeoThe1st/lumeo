@@ -155,6 +155,9 @@ impl Color {
     pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
         Color { r, g, b, a }
     }
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Color {
+        Color { r, g, b, a: 1.0 }
+    }
     pub const fn hex(v: u32) -> Color {
         Color {
             r: ((v >> 16) & 0xff) as f32 / 255.0,

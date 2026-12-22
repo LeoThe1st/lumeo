@@ -1,5 +1,6 @@
 //! Folder listing, Explorer-compatible natural sorting and in-folder navigation.
 
+use super::marks::{Filter, Marks};
 use super::{MediaKind, kind_of};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,8 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
+    /// The other file of a RAW+JPEG pair, shown as one photo with this one.
+    pub pair: Option<PathBuf>,
 }
 
 impl Entry {
@@ -26,6 +29,7 @@ impl Entry {
             size: md.as_ref().map(|m| m.len()).unwrap_or(0),
             modified: md.as_ref().and_then(|m| m.modified().ok()),
             created: md.as_ref().and_then(|m| m.created().ok()),
+            pair: None,
         })
     }
 }
@@ -129,6 +133,7 @@ pub fn list_folder(dir: &Path) -> Vec<Entry> {
             size: md.len(),
             modified: md.modified().ok(),
             created: md.created().ok(),
+            pair: None,
         });
     }
     out
@@ -217,16 +222,58 @@ pub fn list_sorted(dir: &Path, mode: SortMode) -> Listing {
     Listing { dir: dir.to_path_buf(), entries, explorer }
 }
 
+/// Camera formats that are saved next to a RAW file of the same shot.
+const PAIR_EXTS: &[&str] = &["jpg", "jpeg", "heic", "heif"];
+
+/// Files of `all` as they are shown: with `pairs`, a RAW file and the JPEG shot
+/// with it are one entry, showing the JPEG or whichever of the two `current` is.
+fn pair_up(all: &[Entry], current: Option<&Path>) -> Vec<Entry> {
+    use std::collections::HashMap;
+    let stem = |e: &Entry| e.path.with_extension("").to_string_lossy().to_lowercase();
+    // one RAW and one JPEG per name; with more there is no telling who is who
+    let mut names: HashMap<String, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for (i, e) in all.iter().enumerate() {
+        if e.kind == MediaKind::Raw {
+            names.entry(stem(e)).or_default().0.push(i);
+        } else if PAIR_EXTS.contains(&super::ext_of(&e.path).as_str()) {
+            names.entry(stem(e)).or_default().1.push(i);
+        }
+    }
+    // entry -> (what is shown in its place, the other file); None = hidden
+    let mut place: HashMap<usize, Option<(usize, usize)>> = HashMap::new();
+    for v in names.into_values() {
+        if let ([raw], [jpg]) = (v.0.as_slice(), v.1.as_slice()) {
+            let shown = if current == Some(all[*raw].path.as_path()) { (*raw, *jpg) } else { (*jpg, *raw) };
+            // the pair stands where the JPEG is in the list
+            place.insert(*jpg, Some(shown));
+            place.insert(*raw, None);
+        }
+    }
+    let mut out = Vec::with_capacity(all.len());
+    for (i, e) in all.iter().enumerate() {
+        match place.get(&i) {
+            None => out.push(e.clone()),
+            Some(None) => {}
+            Some(Some((shown, other))) => out.push(Entry { pair: Some(all[*other].path.clone()), ..all[*shown].clone() }),
+        }
+    }
+    out
+}
+
 /// Ordered list of files a tab can step through.
 #[derive(Clone, Default)]
 pub struct Navigator {
     pub dir: Option<PathBuf>,
+    /// Everything in the folder.
+    pub all: Vec<Entry>,
+    /// What is shown: pairs joined and the filter applied.
     pub entries: Vec<Entry>,
     pub index: Option<usize>,
     /// The list was built from dropped files rather than a folder.
     pub custom: bool,
     pub pending: bool,
     pub explorer: bool,
+    pub filter: Filter,
 }
 
 impl Navigator {
@@ -234,8 +281,63 @@ impl Navigator {
         self.index.and_then(|i| self.entries.get(i))
     }
 
+    /// Rebuild `entries`. The current file stays in the list even when the
+    /// filter hides it, so stepping goes on from where the user is.
+    pub fn refresh(&mut self, pairs: bool, marks: &Marks, current: Option<&Path>) {
+        self.entries = if pairs { pair_up(&self.all, current) } else { self.all.clone() };
+        if !self.filter.is_none() {
+            let f = self.filter;
+            self.entries.retain(|e| (e.kind.is_image() && f.matches(marks.of(&e.path, e.pair.as_deref()))) || Some(e.path.as_path()) == current);
+        }
+        self.index = current.and_then(|c| self.entries.iter().position(|e| e.path == c));
+    }
+
+    /// Point at `path`, which may be the hidden file of a pair.
     pub fn set_current(&mut self, path: &Path) {
         self.index = self.entries.iter().position(|e| e.path == path);
+        if self.index.is_none() {
+            let Some(i) = self.entries.iter().position(|e| e.pair.as_deref() == Some(path)) else { return };
+            if let Some(e) = self.all.iter().find(|e| e.path == path) {
+                self.entries[i] = Entry { pair: Some(self.entries[i].path.clone()), ..e.clone() };
+                self.index = Some(i);
+            }
+        }
+    }
+
+    /// The listed file with this path, shown or not.
+    pub fn known(&self, path: &Path) -> Option<&Entry> {
+        self.all.iter().find(|e| e.path == path)
+    }
+
+    /// Forget a file that is gone. Returns where it was shown; the other file
+    /// of its pair takes its place.
+    pub fn remove(&mut self, path: &Path) -> Option<usize> {
+        self.all.retain(|e| e.path != path);
+        for e in &mut self.entries {
+            if e.pair.as_deref() == Some(path) {
+                e.pair = None;
+            }
+        }
+        let i = self.entries.iter().position(|e| e.path == path)?;
+        let other = self.entries[i].pair.clone().and_then(|p| self.known(&p).cloned());
+        match other {
+            Some(e) => self.entries[i] = e,
+            None => {
+                self.entries.remove(i);
+            }
+        }
+        Some(i)
+    }
+
+    /// Put new facts about a file (or its new name) in place of the old ones.
+    pub fn replace(&mut self, old: &Path, new: &Entry) {
+        for e in self.all.iter_mut().chain(&mut self.entries) {
+            if e.path == old {
+                *e = Entry { pair: e.pair.take(), ..new.clone() };
+            } else if e.pair.as_deref() == Some(old) {
+                e.pair = Some(new.path.clone());
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -308,6 +410,7 @@ mod tests {
             size: 0,
             modified: None,
             created: None,
+            pair: None,
         };
         let nav = Navigator {
             entries: vec![
@@ -326,5 +429,52 @@ mod tests {
         let empty = Navigator { index: Some(1), ..Default::default() };
         assert!(empty.neighbors(2).is_empty());
         assert_eq!(empty.step(1, None, true), None);
+    }
+
+    fn list(names: &[&str]) -> Navigator {
+        let all = names.iter().map(|n| Entry::from_path(Path::new(n)).unwrap()).collect();
+        Navigator { all, ..Default::default() }
+    }
+
+    fn shown(n: &Navigator) -> Vec<String> {
+        n.entries.iter().map(|e| e.name.clone() + if e.pair.is_some() { "+" } else { "" }).collect()
+    }
+
+    #[test]
+    fn raw_and_jpeg_are_one_photo() {
+        let marks = Marks::default();
+        let mut n = list(&["a.ARW", "a.JPG", "b.jpg", "c.nef", "d.arw", "d.jpg", "d.heic"]);
+        n.refresh(true, &marks, Some(Path::new("a.JPG")));
+        // three files called "d": no telling which two belong together
+        assert_eq!(shown(&n), ["a.JPG+", "b.jpg", "c.nef", "d.arw", "d.jpg", "d.heic"]);
+        assert_eq!(n.index, Some(0));
+        // opening the RAW shows it in the same place
+        n.set_current(Path::new("a.ARW"));
+        assert_eq!((n.index, shown(&n)[0].as_str()), (Some(0), "a.ARW+"));
+        n.refresh(true, &marks, Some(Path::new("a.ARW")));
+        assert_eq!((n.index, shown(&n)[0].as_str()), (Some(0), "a.ARW+"));
+        // one of the two is deleted: the other takes over
+        assert_eq!(n.remove(Path::new("a.ARW")), Some(0));
+        assert_eq!(shown(&n)[..2], ["a.JPG", "b.jpg"]);
+        n.refresh(false, &marks, None);
+        assert_eq!(n.entries.len(), 6);
+    }
+
+    #[test]
+    fn filter_keeps_the_current_photo() {
+        use crate::media::marks::Mark;
+        let mut marks = Marks::default();
+        marks.set(Path::new("b.jpg"), Mark { rating: 4, pick: 0 });
+        marks.set(Path::new("c.jpg"), Mark { rating: 2, pick: 1 });
+        let mut n = list(&["a.jpg", "b.jpg", "c.jpg", "d.mp4"]);
+        n.filter = Filter { rating: 3, pick: None };
+        n.refresh(true, &marks, Some(Path::new("a.jpg")));
+        assert_eq!(shown(&n), ["a.jpg", "b.jpg"]);
+        assert_eq!(n.index, Some(0));
+        n.refresh(true, &marks, Some(Path::new("b.jpg")));
+        assert_eq!(shown(&n), ["b.jpg"]);
+        n.filter = Filter { rating: 0, pick: Some(1) };
+        n.refresh(true, &marks, None);
+        assert_eq!(shown(&n), ["c.jpg"]);
     }
 }

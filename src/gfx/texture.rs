@@ -6,6 +6,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEX_ID: AtomicU64 = AtomicU64::new(1);
 
+/// How the pixels of a texture are stored. Both take four bytes per pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8,
+    /// Ten bits per colour channel, for opaque pictures deeper than 8 bits.
+    Rgb10,
+}
+
+impl PixelFormat {
+    pub(crate) fn wgpu(self) -> wgpu::TextureFormat {
+        match self {
+            PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            PixelFormat::Rgb10 => wgpu::TextureFormat::Rgb10a2Unorm,
+        }
+    }
+}
+
 pub struct GpuTexture {
     pub id: u64,
     pub texture: wgpu::Texture,
@@ -23,6 +40,7 @@ impl GpuTexture {
     }
 }
 
+#[derive(Clone)]
 pub struct Tile {
     pub x: u32,
     pub y: u32,
@@ -31,6 +49,7 @@ pub struct Tile {
     pub tex: Arc<GpuTexture>,
 }
 
+#[derive(Clone)]
 pub struct GpuImage {
     pub width: u32,
     pub height: u32,
@@ -59,13 +78,14 @@ pub struct Uploader {
     pub(crate) texture_bgl: wgpu::BindGroupLayout,
     pub(crate) mip_bgl: wgpu::BindGroupLayout,
     pub(crate) mip_pipeline: wgpu::RenderPipeline,
+    pub(crate) mip_pipeline10: wgpu::RenderPipeline,
     pub(crate) sampler_linear: wgpu::Sampler,
     pub(crate) sampler_nearest: wgpu::Sampler,
     pub(crate) sampler_mip: wgpu::Sampler,
 }
 
 impl Uploader {
-    pub fn create_texture(&self, w: u32, h: u32, mips: bool, label: &str) -> Arc<GpuTexture> {
+    pub fn create_texture(&self, w: u32, h: u32, format: PixelFormat, mips: bool, label: &str) -> Arc<GpuTexture> {
         let mip_level_count = if mips { mip_count(w, h) } else { 1 };
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         if mip_level_count > 1 {
@@ -77,7 +97,7 @@ impl Uploader {
             mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: format.wgpu(),
             usage,
             view_formats: &[],
         });
@@ -103,7 +123,7 @@ impl Uploader {
         })
     }
 
-    /// Write RGBA8 pixels into mip 0 of `tex`. `stride` is in bytes.
+    /// Write pixels (four bytes each) into mip 0 of `tex`. `stride` is in bytes.
     pub fn write_texture(&self, tex: &GpuTexture, data: &[u8], stride: u32, x: u32, y: u32, w: u32, h: u32) {
         if w == 0 || h == 0 {
             return;
@@ -121,8 +141,8 @@ impl Uploader {
         );
     }
 
-    /// Upload straight-alpha RGBA8 pixels as a (tiled) image with mipmaps.
-    pub fn upload_image(&self, w: u32, h: u32, rgba: &[u8], mips: bool) -> GpuImage {
+    /// Upload straight-alpha pixels as a (tiled) image with mipmaps.
+    pub fn upload_image(&self, w: u32, h: u32, rgba: &[u8], format: PixelFormat, mips: bool) -> GpuImage {
         let max = self.max_texture.max(256);
         let mut tiles = Vec::new();
         let stride = w * 4;
@@ -134,7 +154,7 @@ impl Uploader {
             let mut tx = 0;
             while tx < w {
                 let tw = (w - tx).min(max);
-                let tex = self.create_texture(tw, th, mips, "image tile");
+                let tex = self.create_texture(tw, th, format, mips, "image tile");
                 let off = (ty as usize * stride as usize) + tx as usize * 4;
                 let end = off + (th as usize - 1) * stride as usize + tw as usize * 4;
                 if end <= rgba.len() {
@@ -157,7 +177,7 @@ impl Uploader {
 
     /// Single-texture upload without tiling (thumbnails, video frames).
     pub fn upload_texture(&self, w: u32, h: u32, rgba: &[u8], mips: bool) -> Arc<GpuTexture> {
-        let tex = self.create_texture(w, h, mips, "texture");
+        let tex = self.create_texture(w, h, PixelFormat::Rgba8, mips, "texture");
         self.write_texture(&tex, rgba, w * 4, 0, 0, w, h);
         if tex.mips > 1 {
             let mut encoder =
@@ -201,7 +221,8 @@ impl Uploader {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.mip_pipeline);
+            let deep = tex.texture.format() == PixelFormat::Rgb10.wgpu();
+            pass.set_pipeline(if deep { &self.mip_pipeline10 } else { &self.mip_pipeline });
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..3, 0..1);
         }

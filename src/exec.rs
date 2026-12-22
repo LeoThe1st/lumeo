@@ -8,6 +8,7 @@ use crate::geom::{Rect, vec2};
 use crate::i18n::{t, tf};
 use crate::media::folder::{SortKey, SortMode};
 use crate::media::loader::{Msg, PRIO_CURRENT};
+use crate::media::marks::Change;
 use crate::media::{MediaKind, kind_of};
 use crate::tab::{Content, ImageContent, Tab};
 use crate::window::{
@@ -57,15 +58,24 @@ pub fn open_gallery(app: &mut App, wid: WindowId, folder: Option<PathBuf>) {
         folder: folder.clone(),
         query: String::new(),
         scroll: 0.0,
-        items: Vec::new(),
+        nav: Default::default(),
         subfolders: Vec::new(),
         loading: true,
         key: key.clone(),
         selected,
+        picked: Vec::new(),
     };
+    // the same photos as in the tab the gallery is opened from
+    if let Some(w) = app.windows.get(&wid).filter(|w| w.tab().nav.dir == folder) {
+        g.nav.filter = w.tab().nav.filter;
+    }
     match &folder {
         None => {
-            g.items = app.config.recent.iter().map(|r| r.path.clone()).filter(|p| p.exists()).collect();
+            let known = app.config.recent.iter().filter(|r| r.path.exists());
+            g.nav.all = known.filter_map(|r| crate::media::folder::Entry::from_path(&r.path)).collect();
+            g.nav.filter = Default::default();
+            g.nav.refresh(false, &app.marks, None);
+            app.load_marks(g.nav.all.clone());
             g.loading = false;
         }
         Some(dir) => {
@@ -75,7 +85,7 @@ pub fn open_gallery(app: &mut App, wid: WindowId, folder: Option<PathBuf>) {
             let k = key.clone();
             app.sh.as_ref().unwrap().loader.spawn_io(move || {
                 let l = crate::media::folder::list_sorted(&dir, sort);
-                Some(crate::media::loader::Msg::Gallery { key: k, items: l.entries.into_iter().map(|e| e.path).collect() })
+                Some(crate::media::loader::Msg::Gallery { key: k, items: l.entries })
             });
         }
     }
@@ -96,18 +106,17 @@ fn set_sort(app: &mut App, wid: WindowId, key: Option<SortKey>) {
     app.mark_config();
     // re-sort the current tab
     let sort = app.config.sort;
+    let pairs = app.config.pair_raw;
     let Some(w) = app.windows.get_mut(&wid) else { return };
     let tab = w.tab_mut();
     if tab.nav.custom {
-        crate::media::folder::sort_entries(&mut tab.nav.entries, sort, None);
+        crate::media::folder::sort_entries(&mut tab.nav.all, sort, None);
     } else if let Some(dir) = tab.nav.dir.clone() {
         let l = crate::media::folder::list_sorted(&dir, sort);
-        tab.nav.entries = l.entries;
+        tab.nav.all = l.entries;
         tab.nav.explorer = l.explorer;
     }
-    if let Some(p) = tab.path.clone() {
-        tab.nav.set_current(&p);
-    }
+    tab.nav.refresh(pairs, &app.marks, tab.path.as_deref());
     w.filmstrip_target = w.tab().nav.index;
     let name = match sort.key {
         SortKey::Explorer => t("sort.explorer"),
@@ -158,49 +167,73 @@ pub fn close_tab(app: &mut App, wid: WindowId, idx: usize) {
     app.switch_tab(wid, a);
 }
 
+/// Move the open photo to the trash: both files of a pair, and the rating
+/// kept next to it.
 fn delete_current(app: &mut App, wid: WindowId) {
     let Some(w) = app.windows.get_mut(&wid) else { return };
     let Some(path) = w.tab().path.clone() else { return };
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = crate::media::folder::file_name(&path);
+    // when comparing, go on with one of the others
+    let partner = w.compare.as_ref().and_then(|c| c.shots.iter().map(|s| &s.path).find(|p| **p != path)).cloned();
+    let nav = &w.tab().nav;
+    let pair = nav.current().and_then(|e| e.pair.clone());
+    let text = match &pair {
+        Some(p) => tf("confirm.deletePair", &[&name, &crate::media::folder::file_name(p)]),
+        None => tf("confirm.delete", &[&name]),
+    };
+    let files: Vec<PathBuf> = std::iter::once(path).chain(pair).collect();
+    let side = files.iter().map(|p| crate::media::marks::sidecar(p)).filter(|s| {
+        // another file with the same name may be using it
+        let shared = nav.all.iter().any(|e| !files.contains(&e.path) && crate::media::marks::sidecar(&e.path) == **s);
+        !shared && s.is_file()
+    });
+    let sidecars: Vec<PathBuf> = side.collect();
     let yes = crate::window::Action::run(move |app, wid| {
         let Some(w) = app.windows.get_mut(&wid) else { return };
         let idx = w.active;
         // release the file (players keep it open)
         w.tabs[idx].content = Content::Empty;
-        match crate::platform::move_to_trash(&path) {
-            Ok(()) => {
-                app.sh().loader.cache.remove(&path);
-                app.sh().thumbs.invalidate(&path);
-                let w = app.windows.get_mut(&wid).unwrap();
-                let tab = &mut w.tabs[idx];
-                let pos = tab.nav.entries.iter().position(|e| e.path == path);
-                if let Some(p) = pos {
-                    tab.nav.entries.remove(p);
-                }
-                let next = pos.and_then(|p| tab.nav.entries.get(p.min(tab.nav.entries.len().saturating_sub(1)))).map(|e| e.path.clone());
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                w.toast(tf("toast.deleted", &[&name]), false);
-                match next {
-                    Some(n) => app.load_into_tab(wid, idx, n, false),
-                    None => {
-                        let w = app.windows.get_mut(&wid).unwrap();
-                        let tab = &mut w.tabs[idx];
-                        tab.path = None;
-                        tab.kind = None;
-                        tab.content = Content::Empty;
-                        app.update_title(wid);
-                    }
-                }
+        let mut pos = None;
+        let mut failed = None;
+        for f in &files {
+            if let Err(e) = crate::platform::move_to_trash(f) {
+                failed = Some((f.clone(), e));
+                break;
             }
-            Err(e) => {
-                let w = app.windows.get_mut(&wid).unwrap();
-                w.toast(tf("toast.deleteFailed", &[&e]), true);
-                let p = path.clone();
-                app.load_into_tab(wid, idx, p, false);
+            app.sh().loader.cache.remove(f);
+            app.sh().thumbs.invalidate(f);
+            let w = app.windows.get_mut(&wid).unwrap();
+            pos = pos.max(w.tabs[idx].nav.remove(f));
+            w.drop_compared(f);
+        }
+        let w = app.windows.get_mut(&wid).unwrap();
+        if let Some((f, e)) = failed {
+            w.toast(tf("toast.deleteFailed", &[&e]), true);
+            app.load_into_tab(wid, idx, f, false);
+            return;
+        }
+        for s in &sidecars {
+            if let Err(e) = crate::platform::move_to_trash(s) {
+                log::warn!("delete {}: {e}", s.display());
+            }
+        }
+        w.toast(tf("toast.deleted", &[&name]), false);
+        let tab = &w.tabs[idx];
+        // the one that took its place, or the last one
+        let near = tab.nav.entries.get(pos.unwrap_or(0)).or(tab.nav.entries.last()).map(|e| e.path.clone());
+        match partner.or(near) {
+            Some(n) => app.load_into_tab(wid, idx, n, false),
+            None => {
+                let tab = &mut w.tabs[idx];
+                tab.path = None;
+                tab.kind = None;
+                tab.nav.index = None;
+                tab.content = Content::Empty;
+                app.update_title(wid);
             }
         }
     });
-    w.overlay = Overlay::Confirm(ConfirmState { text: tf("confirm.delete", &[&name]), yes: Some(yes) });
+    w.overlay = Overlay::Confirm(ConfirmState { text, yes: Some(yes) });
     w.request_redraw();
 }
 
@@ -215,29 +248,22 @@ fn copy_image(app: &mut App, wid: WindowId) {
         let sel = tab.edit.selection;
         app.sh().loader.spawn(PRIO_CURRENT, move || {
             let result = d.with_pixels().and_then(|d| {
-                let mut rgba = d.frames[frame].rgba.as_ref().clone();
-                let (mut w0, mut h0) = (d.width, d.height);
-                if let Some(sel) = sel {
-                    let x0 = sel.x0.max(0.0) as u32;
-                    let y0 = sel.y0.max(0.0) as u32;
-                    let x1 = (sel.x1 as u32).min(d.width);
-                    let y1 = (sel.y1 as u32).min(d.height);
-                    if x1 > x0 && y1 > y0 {
-                        let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
-                        for y in y0..y1 {
-                            let s = ((y * d.width + x0) * 4) as usize;
-                            out.extend_from_slice(&rgba[s..s + ((x1 - x0) * 4) as usize]);
-                        }
-                        rgba = out;
-                        w0 = x1 - x0;
-                        h0 = y1 - y0;
+                let crop = sel.and_then(|s| {
+                    let (x, y) = (s.x0.max(0.0) as u32, s.y0.max(0.0) as u32);
+                    let (x1, y1) = ((s.x1 as u32).min(d.width), (s.y1 as u32).min(d.height));
+                    (x1 > x && y1 > y).then(|| EditOp::Crop { x, y, w: x1 - x, h: y1 - y })
+                });
+                let one = |px| crate::media::decode::Frame { px, delay_ms: 0 };
+                let px = d.frames[frame].px.clone();
+                let part = match crop {
+                    Some(op) => {
+                        let still = crate::media::decode::Decoded::new(d.width, d.height, vec![one(px)], d.info.clone(), false);
+                        crate::edit::apply_ops(&still, &[op])?
                     }
-                }
-                if !adj.is_identity() || !crate::edit::curve_is_identity(&curve) {
-                    let lut = crate::edit::curve_lut(&curve);
-                    let lut = if crate::edit::curve_is_identity(&curve) { None } else { Some(&lut) };
-                    crate::edit::apply_adjust(&mut rgba, &adj, lut);
-                }
+                    None => crate::media::decode::Decoded::new(d.width, d.height, vec![one(px)], d.info.clone(), false),
+                };
+                let (w0, h0) = (part.width, part.height);
+                let mut rgba = Arc::unwrap_or_clone(crate::edit::corrected(&part.frames[0].px, &adj, &curve).rgba8());
                 // the clipboard carries no profile: others expect sRGB
                 if let Some(c) = &d.info.color {
                     crate::color::to_srgb(c, &mut rgba);
@@ -267,7 +293,7 @@ fn paste(app: &mut App, wid: WindowId) {
         let d = crate::media::decode::Decoded::new(
             w0,
             h0,
-            vec![crate::media::decode::Frame { rgba: Arc::new(rgba), delay_ms: 0 }],
+            vec![crate::media::decode::Frame { px: crate::media::decode::Pixels::U8(Arc::new(rgba)), delay_ms: 0 }],
             crate::media::decode::ImageInfo { format: "Clipboard".into(), bit_depth: "8".into(), ..Default::default() },
             false,
         );
@@ -419,6 +445,10 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         }
         Back => history(app, wid, -1),
         Forward => history(app, wid, 1),
+        ZoomIn | ZoomOut | ZoomFit | Zoom25 | Zoom50 | Zoom100 | Zoom200 if app.windows[&wid].compare.is_some() => {
+            let w = app.windows.get_mut(&wid).unwrap();
+            crate::view::compare::zoom_command(w, c);
+        }
         ZoomIn | ZoomOut | ZoomFit => {
             let w = app.windows.get_mut(&wid).unwrap();
             let tab = w.tab_mut();
@@ -467,6 +497,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         Reading => {
             let w = app.windows.get_mut(&wid).unwrap();
             w.reading = !w.reading;
+            w.compare = None;
             if w.reading {
                 w.tab_mut().reading_scroll = 0.0;
             }
@@ -486,6 +517,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
             .to_string();
             let w = app.windows.get_mut(&wid).unwrap();
             w.reading = true;
+            w.compare = None;
             w.toast_keyed(tf("toast.readingLayout", &[&name]), false, Some("reading"));
         }
         ReadingDirection => {
@@ -634,6 +666,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         }
         CropMode => {
             let w = app.windows.get_mut(&wid).unwrap();
+            w.compare = None;
             let tab = w.tab_mut();
             if tab.image().is_none() {
                 return;
@@ -644,6 +677,26 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
             } else {
                 w.toast(t("edit.cropHint"), false);
             }
+        }
+        Rate1 => app.mark_selected(wid, Change::Rating(1)),
+        Rate2 => app.mark_selected(wid, Change::Rating(2)),
+        Rate3 => app.mark_selected(wid, Change::Rating(3)),
+        Rate4 => app.mark_selected(wid, Change::Rating(4)),
+        Rate5 => app.mark_selected(wid, Change::Rating(5)),
+        RateNone => app.mark_selected(wid, Change::Rating(0)),
+        Pick => app.mark_selected(wid, Change::Pick(1)),
+        Reject => app.mark_selected(wid, Change::Pick(-1)),
+        Unflag => app.mark_selected(wid, Change::Pick(0)),
+        Filter => {
+            let w = app.windows.get_mut(&wid).unwrap();
+            crate::view::marks::open_filter_menu(w, None);
+        }
+        SwitchPair => app.switch_pair(wid),
+        Compare => app.toggle_compare(wid),
+        Clipping => {
+            let w = app.windows.get_mut(&wid).unwrap();
+            w.clipping = !w.clipping;
+            w.toast_keyed(if w.clipping { t("toast.clippingOn") } else { t("toast.clippingOff") }, false, Some("clipping"));
         }
         Revert => {
             let w = app.windows.get_mut(&wid).unwrap();
@@ -839,6 +892,8 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
                 tab.edit.mode = EditMode::None;
                 tab.edit.selection = None;
                 tab.av.sel = None;
+            } else if w.compare.is_some() {
+                w.compare = None;
             } else if w.side != SidePanel::None {
                 w.side = SidePanel::None;
             } else if w.slideshow.is_some() {

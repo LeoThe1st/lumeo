@@ -1,13 +1,79 @@
-//! Decoding of still and animated images into straight-alpha RGBA8.
+//! Decoding of still and animated images into straight-alpha RGBA, 8 or 16 bits
+//! per channel.
 
 use super::{MediaKind, ext_of, kind_of};
+use crate::gfx::PixelFormat;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Straight-alpha RGBA pixels. RAW develops and 16-bit files keep 16 bits per
+/// channel, so strong corrections have something to work with.
+#[derive(Clone)]
+pub enum Pixels {
+    U8(Arc<Vec<u8>>),
+    U16(Arc<Vec<u16>>),
+}
+
+impl Pixels {
+    pub fn none() -> Pixels {
+        Pixels::U8(Arc::default())
+    }
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Pixels::U8(v) => v.is_empty(),
+            Pixels::U16(v) => v.is_empty(),
+        }
+    }
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Pixels::U8(v) => v.len() as u64,
+            Pixels::U16(v) => v.len() as u64 * 2,
+        }
+    }
+    /// The pixels in 8 bits, converted when they are deeper.
+    pub fn rgba8(&self) -> Arc<Vec<u8>> {
+        match self {
+            Pixels::U8(v) => v.clone(),
+            Pixels::U16(v) => Arc::new(v.iter().map(|&v| to8(v)).collect()),
+        }
+    }
+    fn is_opaque(&self) -> bool {
+        match self {
+            Pixels::U8(v) => v.chunks_exact(4).all(|p| p[3] == 255),
+            Pixels::U16(v) => v.chunks_exact(4).all(|p| p[3] == 0xffff),
+        }
+    }
+}
+
+/// 16-bit channel value to the nearest 8-bit one.
+pub fn to8(v: u16) -> u8 {
+    ((v as u32 * 255 + 32767) / 65535) as u8
+}
+
+/// Pixels picked on an even grid, enough for a histogram.
+const SAMPLES: usize = 1 << 17;
+
+fn take_samples(px: &Pixels, w: u32, h: u32) -> Vec<[u16; 3]> {
+    let (w, h) = (w as usize, h as usize);
+    let step = ((w * h) as f64 / SAMPLES as f64).sqrt().ceil().max(1.0) as usize;
+    let mut out = Vec::with_capacity((w / step + 1) * (h / step + 1));
+    for y in (step / 2..h).step_by(step) {
+        for x in (step / 2..w).step_by(step) {
+            let i = (y * w + x) * 4;
+            match px {
+                Pixels::U8(v) if v[i + 3] > 0 => out.push([v[i] as u16 * 257, v[i + 1] as u16 * 257, v[i + 2] as u16 * 257]),
+                Pixels::U16(v) if v[i + 3] > 0 => out.push([v[i], v[i + 1], v[i + 2]]),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 pub struct Frame {
-    pub rgba: Arc<Vec<u8>>,
+    pub px: Pixels,
     pub delay_ms: u32,
 }
 
@@ -36,6 +102,8 @@ pub struct Decoded {
     /// Set when the pixels were released after upload: decoding this file at
     /// this stage again gives them back (see [`Decoded::with_pixels`]).
     pub reload: Option<(PathBuf, Stage)>,
+    /// Sampled pixels of the first frame, for the histogram.
+    pub samples: Arc<Vec<[u16; 3]>>,
 }
 
 impl Decoded {
@@ -43,22 +111,33 @@ impl Decoded {
         if info.color.is_none() {
             info.color = crate::color::image_profile(info.icc.as_deref(), info.exif.as_deref());
         }
-        Decoded { width, height, frames, info, preview, gpu: None, reload: None }
+        let want = width as usize * height as usize * 4;
+        let samples = match frames.first().map(|f| &f.px) {
+            Some(px @ Pixels::U8(v)) if v.len() >= want => take_samples(px, width, height),
+            Some(px @ Pixels::U16(v)) if v.len() >= want => take_samples(px, width, height),
+            _ => Vec::new(),
+        };
+        Decoded { width, height, frames, info, preview, gpu: None, reload: None, samples: Arc::new(samples) }
     }
     /// Bytes of pixel data held in RAM.
     pub fn bytes(&self) -> u64 {
-        self.frames.iter().map(|f| f.rgba.len() as u64).sum()
+        self.frames.iter().map(|f| f.px.bytes()).sum::<u64>() + self.samples.len() as u64 * 6
     }
     /// Bytes of texture memory held on the GPU.
     pub fn gpu_bytes(&self) -> u64 {
         self.gpu.as_ref().map_or(0, |g| g.bytes())
     }
     pub fn has_pixels(&self) -> bool {
-        !self.frames.is_empty() && self.frames.iter().all(|f| !f.rgba.is_empty())
+        !self.frames.is_empty() && self.frames.iter().all(|f| !f.px.is_empty())
     }
     /// Upload one frame, tagged with this image's colour space.
     pub fn upload(&self, up: &crate::gfx::Uploader, frame: usize) -> crate::gfx::GpuImage {
-        let mut g = up.upload_image(self.width, self.height, &self.frames[frame].rgba, true);
+        let px = &self.frames[frame].px;
+        let mut g = match px {
+            // ten bits per channel take no more memory than eight
+            Pixels::U16(v) if px.is_opaque() => up.upload_image(self.width, self.height, &pack10(v), PixelFormat::Rgb10, true),
+            _ => up.upload_image(self.width, self.height, &px.rgba8(), PixelFormat::Rgba8, true),
+        };
         g.color = self.info.color.clone();
         g
     }
@@ -69,7 +148,7 @@ impl Decoded {
             return;
         }
         self.gpu = Some(Arc::new(self.upload(up, 0)));
-        self.frames[0].rgba = Arc::new(Vec::new());
+        self.frames[0].px = Pixels::none();
         self.reload = Some((path.to_path_buf(), stage));
     }
     /// This image with its pixels in RAM, decoding the file again if they
@@ -90,13 +169,30 @@ impl Decoded {
         self.frames.len() > 1
     }
     pub fn from_dynamic(img: DynamicImage, info: ImageInfo, preview: bool) -> Decoded {
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        Decoded::new(w, h, vec![Frame { rgba: Arc::new(rgba.into_raw()), delay_ms: 0 }], info, preview)
+        let (w, h) = (img.width(), img.height());
+        let deep = matches!(
+            img,
+            DynamicImage::ImageLuma16(_) | DynamicImage::ImageLumaA16(_) | DynamicImage::ImageRgb16(_) | DynamicImage::ImageRgba16(_)
+        );
+        let px = if deep { Pixels::U16(Arc::new(img.into_rgba16().into_raw())) } else { Pixels::U8(Arc::new(img.into_rgba8().into_raw())) };
+        Decoded::new(w, h, vec![Frame { px, delay_ms: 0 }], info, preview)
     }
-    pub fn first(&self) -> &Arc<Vec<u8>> {
-        &self.frames[0].rgba
+    /// The first frame in 8 bits.
+    pub fn first(&self) -> Arc<Vec<u8>> {
+        self.frames[0].px.rgba8()
     }
+}
+
+/// Pack opaque 16-bit pixels for an `Rgb10a2Unorm` texture.
+fn pack10(px: &[u16]) -> Vec<u8> {
+    let mut out = vec![0u8; px.len()];
+    crate::edit::parallel(px, &mut out, 4, |src, dst| {
+        let q = |v: u16| (v as u32 * 1023 + 32767) / 65535;
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            d.copy_from_slice(&(q(s[0]) | q(s[1]) << 10 | q(s[2]) << 20 | 3 << 30).to_le_bytes());
+        }
+    });
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -212,7 +308,7 @@ fn collect_frames(frames: image::Frames, info: ImageInfo) -> Result<Decoded, Str
         w = buf.width();
         h = buf.height();
         total += buf.len() as u64;
-        out.push(Frame { rgba: Arc::new(buf.into_raw()), delay_ms: delay });
+        out.push(Frame { px: Pixels::U8(Arc::new(buf.into_raw())), delay_ms: delay });
         if total > ANIM_BUDGET {
             log::warn!("animation truncated at {} frames (memory budget)", out.len());
             break;
@@ -252,7 +348,7 @@ fn decode_jxl(path: &Path) -> Result<Decoded, String> {
         info.has_alpha = ch == 2 || ch == 4;
         let delay = if n > 1 { ((render.duration() as u64 * 1000 * tps_den) / tps_num.max(1)).max(20) as u32 } else { 0 };
         total += rgba.len() as u64;
-        frames.push(Frame { rgba: Arc::new(rgba), delay_ms: delay });
+        frames.push(Frame { px: Pixels::U8(Arc::new(rgba)), delay_ms: delay });
         if total > ANIM_BUDGET {
             break;
         }
@@ -284,7 +380,7 @@ pub fn decode_thumbnail(path: &Path, max: u32) -> Result<(u32, u32, Vec<u8>), St
         }
     }
     let d = decode(path, Stage::Quick)?;
-    let (w, h, mut px) = downscale(d.width, d.height, d.first(), max);
+    let (w, h, mut px) = downscale(d.width, d.height, &d.first(), max);
     if let Some(c) = &d.info.color {
         crate::color::to_srgb(c, &mut px);
     }

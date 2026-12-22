@@ -1,7 +1,9 @@
 //! Building each frame's UI: layout, chrome, content, panels and overlays.
 
 pub mod chrome;
+pub mod compare;
 pub mod content;
+pub mod marks;
 pub mod overlays;
 pub mod palette;
 pub mod panels;
@@ -35,6 +37,7 @@ pub struct Cx<'a> {
     pub loader: &'a mut Loader,
     pub renderer: &'a Renderer,
     pub pages: &'a mut HashMap<PathBuf, (Arc<GpuImage>, Instant)>,
+    pub marks: &'a crate::media::marks::Marks,
     pub actions: Vec<Action>,
     pub wid: WindowId,
     pub window_count: usize,
@@ -60,7 +63,7 @@ impl Cx<'_> {
 
 pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Color) {
     let window_count = app.windows.len();
-    let App { sh, windows, config, keymap, pages, .. } = app;
+    let App { sh, windows, config, keymap, pages, marks, .. } = app;
     let sh = sh.as_mut().unwrap();
     let crate::app::Shared { renderer, text, loader, thumbs, theme } = sh;
     let w = windows.get_mut(&wid).unwrap();
@@ -78,6 +81,7 @@ pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Colo
         loader,
         renderer,
         pages,
+        marks,
         actions: Vec::new(),
         wid,
         window_count,
@@ -228,7 +232,8 @@ fn keyboard(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
                 continue;
             }
         }
-        let Some(c) = cx.keymap.resolve(k, image, av) else { continue };
+        let gallery = matches!(w.overlay, Overlay::Gallery(_));
+        let Some(c) = cx.keymap.resolve(k, image || gallery, av && !gallery) else { continue };
         if modal && !text_focus {
             // only commands that make sense above a dialog
             let allowed = matches!(
@@ -246,12 +251,22 @@ fn keyboard(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
                     | Command::Quit
                     | Command::NewWindow
             );
-            if matches!(w.overlay, Overlay::Gallery(_)) && !allowed {
-                if matches!(c, Command::Next | Command::Prev | Command::NextImage | Command::PrevImage) {
-                    continue;
-                }
-            }
-            if !allowed {
+            // these work on what is selected in the gallery
+            let on_selection = matches!(
+                c,
+                Command::Rate1
+                    | Command::Rate2
+                    | Command::Rate3
+                    | Command::Rate4
+                    | Command::Rate5
+                    | Command::RateNone
+                    | Command::Pick
+                    | Command::Reject
+                    | Command::Unflag
+                    | Command::Filter
+                    | Command::Compare
+            );
+            if !(allowed || gallery && on_selection) {
                 continue;
             }
         }

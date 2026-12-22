@@ -158,6 +158,9 @@ impl Burst {
             if kind_of(&p).is_some() {
                 self.touch(std::iter::once(dir.to_path_buf()));
                 self.files.insert(p);
+            } else if super::ext_of(&p) == "xmp" {
+                // ratings changed in Lightroom: list the folder again
+                self.touch(std::iter::once(dir.to_path_buf()));
             }
         }
     }

@@ -41,6 +41,8 @@ pub fn main_menu(cx: &Cx) -> Vec<MenuItem> {
         MenuItem::cmd(t("menu.newWindow"), k(Command::NewWindow), Some(Icon::Window), Command::NewWindow),
         MenuItem::Separator,
         MenuItem::cmd(t("menu.gallery"), k(Command::Gallery), Some(Icon::Grid), Command::Gallery),
+        MenuItem::cmd(crate::i18n::command_name(Command::Filter), k(Command::Filter), Some(Icon::Filter), Command::Filter),
+        MenuItem::cmd(crate::i18n::command_name(Command::Compare), k(Command::Compare), Some(Icon::Compare), Command::Compare),
         MenuItem::cmd(t("menu.palette"), k(Command::Palette), Some(Icon::Search), Command::Palette),
         MenuItem::Separator,
         MenuItem::Header(t("menu.sort").to_string()),
@@ -410,13 +412,24 @@ pub fn bottom_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         let l = ui.text_in(Rect::new(x, r.y0, x + ui.sp(120.0), r.y1), &left_text, st, th.text, Align::Start);
         x += l.w + ui.sp(14.0);
     }
-    if !info.is_empty() {
-        ui.text_in(Rect::new(x, r.y0, x + ui.sp(260.0), r.y1), &info, st, th.text_dim, Align::Start);
+    let cw = (bs + ui.sp(2.0)) * 7.0 + ui.sp(64.0);
+    let cx0 = r.center().x - cw / 2.0;
+    // marks, then the size if there is still room for it
+    let info_w = if info.is_empty() { 0.0 } else { ui.layout(&info, st).w + ui.sp(14.0) };
+    let photo = w.tab().path.clone().filter(|p| crate::media::marks::supported(p));
+    let marks_w = super::marks::bar_width(ui) + ui.sp(14.0);
+    let marks_fit = photo.is_some() && x + marks_w <= cx0;
+    if info_w > 0.0 && x + info_w + if marks_fit { marks_w } else { 0.0 } <= cx0 {
+        ui.text_in(Rect::new(x, r.y0, x + info_w, r.y1), &info, st, th.text_dim, Align::Start);
+        x += info_w;
+    }
+    if let Some(p) = photo.filter(|_| marks_fit) {
+        if let Some(c) = super::marks::bar(ui, cx, x, cy, ("bb.mark", 0), super::marks::current(cx, w, &p), false) {
+            cx.run(move |app, wid| app.mark_selected(wid, c));
+        }
     }
 
     // center: navigation & zoom
-    let cw = (bs + ui.sp(2.0)) * 7.0 + ui.sp(64.0);
-    let cx0 = r.center().x - cw / 2.0;
     let has_img = w.tab().image().is_some();
     if ui.icon_button(btn(0.0, cx0), id("bb.prev"), Icon::ChevronLeft, &cx.tip(t("tip.prev"), Command::Prev)).clicked {
         cx.cmd(Command::Prev);
@@ -427,6 +440,7 @@ pub fn bottom_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     // zoom readout (click = fit / 100%)
     let vp = w.content_rect;
     let zoom_txt = match w.tab().display_size() {
+        _ if w.compare.is_some() => super::compare::scale(w).map_or("—".into(), |z| format!("{:.0}%", z * 100.0)),
         Some((iw, ih)) => format!("{:.0}%", w.tab().view.effective(iw, ih, vp) * 100.0),
         None => "—".into(),
     };
@@ -437,7 +451,9 @@ pub fn bottom_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     }
     ui.text_in(zr, &zoom_txt, ui.font(12.5), th.text, Align::Center);
     ui.tooltip(&zresp, &cx.tip(t("tip.zoomFit"), Command::ZoomFit));
-    if zresp.clicked {
+    if zresp.clicked && w.compare.is_some() {
+        cx.cmd(Command::ZoomFit);
+    } else if zresp.clicked {
         let tab = w.tab_mut();
         if tab.view.fit {
             if let Some((iw, ih)) = tab.display_size() {
@@ -489,6 +505,17 @@ pub fn bottom_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     }
     if ui.icon_button(rb(4.0), id("bb.gallery"), Icon::Grid, &cx.tip(t("tip.gallery"), Command::Gallery)).clicked {
         cx.cmd(Command::Gallery);
+    }
+    // the last two only where they don't run into the middle
+    if rb(6.0).x0 > cx1 + (bs + gap2) * 5.0 {
+        if ui.icon_button_ex(rb(5.0), id("bb.compare"), Icon::Compare, &cx.tip(t("compare.title"), Command::Compare), th.text, w.compare.is_some()).clicked {
+            cx.cmd(Command::Compare);
+        }
+        let on = !w.tab().nav.filter.is_none();
+        let fr = rb(6.0);
+        if ui.icon_button_ex(fr, id("bb.filter"), Icon::Filter, &cx.tip(t("filter.title"), Command::Filter), th.text, on).clicked {
+            super::marks::open_filter_menu(w, Some(vec2(fr.x0, fr.y0 - ui.sp(4.0))));
+        }
     }
     let _ = (bh, WheelAction::Zoom);
 }
@@ -545,6 +572,7 @@ pub fn filmstrip(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         let path = e.path.clone();
         let kind = e.kind;
         let name = e.name.clone();
+        let pair = e.pair.clone();
         let cresp = ui.interact(cr, id(("film", i)));
         let is_cur = Some(i) == cur;
         let rad = ui.sp(6.0);
@@ -572,6 +600,7 @@ pub fn filmstrip(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
             ui.dl.rect(br, Color::BLACK.alpha(0.55), ui.sp(3.0));
             ui.icon(Rect::from_center(br.center(), s * 0.8, s * 0.8), kind_icon(Some(kind)), Color::WHITE);
         }
+        super::marks::badges(ui, cr, cx.marks.of(&path, pair.as_deref()), pair.is_some(), 9.0);
         if is_cur {
             ui.dl.rect_border(cr.expand(1.0), Color::TRANSPARENT, rad + 1.0, ui.sp(2.0), th.accent);
         } else if cresp.hovered {

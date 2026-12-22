@@ -115,6 +115,7 @@ pub struct App {
     pub first_frame_done: bool,
     pub watcher: Option<FolderWatcher>,
     pub awake: Awake,
+    pub marks: crate::media::marks::Marks,
 }
 
 pub fn theme_for(pref: ThemePref, system_dark: Option<bool>) -> Theme {
@@ -146,6 +147,7 @@ impl App {
             wake_pending: Arc::new(AtomicBool::new(false)),
             pending_open: vec![(initial, new_window)],
             closed_tabs: Vec::new(),
+            marks: Default::default(),
             config_dirty: false,
             config_saved_at: Instant::now(),
             export_id: 0,
@@ -359,10 +361,12 @@ impl App {
             // Browse just the dropped/opened files, in Explorer-like order.
             let mut entries: Vec<_> = files.iter().filter_map(|p| crate::media::folder::Entry::from_path(p)).collect();
             crate::media::folder::sort_entries(&mut entries, self.config.sort, None);
-            let first = entries.first().map(|e| e.path.clone());
+            self.load_marks(entries.clone());
+            let mut nav = Navigator { all: entries, custom: true, ..Default::default() };
+            nav.refresh(self.config.pair_raw, &self.marks, None);
+            let first = nav.entries.first().map(|e| e.path.clone());
             if let Some(w) = self.windows.get_mut(&wid) {
-                let tab = &mut w.tabs[idx];
-                tab.nav = Navigator { dir: None, entries, index: None, custom: true, pending: false, explorer: false };
+                w.tabs[idx].nav = nav;
             }
             if let Some(f) = first {
                 self.load_into_tab(wid, idx, f, false);
@@ -374,10 +378,12 @@ impl App {
 
     pub fn open_folder(&mut self, wid: WindowId, idx: usize, dir: PathBuf) {
         let listing = crate::media::folder::list_sorted(&dir, self.config.sort);
-        let first = listing.entries.first().map(|e| e.path.clone());
+        self.load_marks(listing.entries.clone());
+        let mut nav = Navigator { dir: Some(dir.clone()), all: listing.entries, explorer: listing.explorer, ..Default::default() };
+        nav.refresh(self.config.pair_raw, &self.marks, None);
+        let first = nav.entries.first().map(|e| e.path.clone());
         if let Some(w) = self.windows.get_mut(&wid) {
-            let tab = &mut w.tabs[idx];
-            tab.nav = Navigator { dir: Some(dir.clone()), entries: listing.entries, index: None, custom: false, pending: false, explorer: listing.explorer };
+            w.tabs[idx].nav = nav;
         }
         match first {
             Some(f) => self.load_into_tab(wid, idx, f, false),
@@ -427,6 +433,7 @@ impl App {
         let autoplay = self.config.autoplay_video;
         let loop_video = self.config.loop_video;
         let sort = self.config.sort;
+        let pairs = self.config.pair_raw;
         let waker = self.sh().loader.waker.clone();
         let cached = self.sh().loader.cache.get(&path);
         let Some(win) = self.windows.get_mut(&wid) else { return };
@@ -444,7 +451,12 @@ impl App {
         tab.reading_scroll = 0.0;
         tab.push_history(&path);
         if !relist {
-            tab.nav.set_current(&path);
+            if tab.nav.filter.is_none() {
+                tab.nav.set_current(&path);
+            } else {
+                // the photo we leave may not fit the filter any more
+                tab.nav.refresh(pairs, &self.marks, Some(&path));
+            }
         }
         let tab_id = tab.id;
         match kind {
@@ -492,16 +504,10 @@ impl App {
                     let tab = &mut w.tabs[idx];
                     let same_dir = tab.nav.dir.as_deref() == Some(dir.as_path()) && !tab.nav.custom;
                     if same_dir {
-                        tab.nav.set_current(&path);
+                        tab.nav.refresh(pairs, &self.marks, Some(&path));
                     } else {
-                        tab.nav = Navigator {
-                            dir: Some(dir.clone()),
-                            entries: crate::media::folder::Entry::from_path(&path).into_iter().collect(),
-                            index: Some(0),
-                            custom: false,
-                            pending: true,
-                            explorer: false,
-                        };
+                        let all: Vec<_> = crate::media::folder::Entry::from_path(&path).into_iter().collect();
+                        tab.nav = Navigator { dir: Some(dir.clone()), entries: all.clone(), all, index: Some(0), pending: true, ..Default::default() };
                     }
                     if !same_dir || tab.nav.index.is_none() {
                         tab.nav.pending = true;
@@ -546,16 +552,53 @@ impl App {
             return;
         }
         let group = if same_type { tab.kind.map(|k| k.group()) } else { None };
-        let Some(next) = tab.nav.step(delta, group, wrap) else { return };
+        let tab = &mut w.tabs[idx];
+        let next = match &w.compare {
+            None => tab.nav.step(delta, group, wrap),
+            // change the photo in this pane, skipping the ones in the others
+            Some(c) => {
+                let start = tab.nav.index;
+                let mut next = None;
+                for _ in 0..crate::photo::COMPARE_MAX {
+                    next = tab.nav.step(delta, Some(0), wrap);
+                    tab.nav.index = next.or(start);
+                    if next.is_none_or(|i| !c.has(&tab.nav.entries[i].path)) {
+                        break;
+                    }
+                }
+                tab.nav.index = start;
+                next.filter(|i| !c.has(&tab.nav.entries[*i].path))
+            }
+        };
+        let Some(next) = next else { return };
         let path = tab.nav.entries[next].path.clone();
         self.load_into_tab(wid, idx, path, false);
     }
 
     pub fn navigate_to_index(&mut self, wid: WindowId, i: usize) {
-        let Some(w) = self.windows.get(&wid) else { return };
-        let idx = w.active;
-        let Some(e) = w.tab().nav.entries.get(i) else { return };
+        let Some(e) = self.windows.get(&wid).and_then(|w| w.tab().nav.entries.get(i)) else { return };
         let path = e.path.clone();
+        self.go_to(wid, path);
+    }
+
+    /// Show another file of the current list, asking about unsaved edits.
+    pub fn go_to(&mut self, wid: WindowId, path: PathBuf) {
+        let Some(w) = self.windows.get_mut(&wid) else { return };
+        if w.tab().path.as_ref() == Some(&path) {
+            return;
+        }
+        if w.tab().edit.dirty() {
+            let yes = Action::run(move |app, wid| {
+                if let Some(w) = app.windows.get_mut(&wid) {
+                    w.tab_mut().edit.reset();
+                }
+                app.go_to(wid, path);
+            });
+            w.overlay = Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").to_string(), yes: Some(yes) });
+            w.request_redraw();
+            return;
+        }
+        let idx = w.active;
         self.load_into_tab(wid, idx, path, false);
     }
 
@@ -579,6 +622,12 @@ impl App {
                         self.sh().loader.request_decode(&path, Stage::Quick, PRIO_CURRENT);
                     }
                     return;
+                }
+                for w in self.windows.values_mut() {
+                    for s in w.compare.iter_mut().flat_map(|c| &mut c.shots).filter(|s| s.path == path) {
+                        s.decoded(&result);
+                        w.window.request_redraw();
+                    }
                 }
                 match result {
                     Ok(d) => {
@@ -635,19 +684,19 @@ impl App {
                 }
             }
             Msg::Listed { tab: tab_id, listing } => {
+                self.load_marks(listing.entries.clone());
+                let pairs = self.config.pair_raw;
                 let mut target = None;
                 for (wid, w) in self.windows.iter_mut() {
                     if let Some(i) = w.tabs.iter().position(|t| t.id == tab_id) {
                         let tab = &mut w.tabs[i];
                         if tab.path.as_ref().and_then(|p| p.parent()) == Some(listing.dir.as_path()) {
-                            tab.nav.entries = listing.entries;
+                            tab.nav.all = listing.entries;
                             tab.nav.dir = Some(listing.dir);
                             tab.nav.pending = false;
                             tab.nav.explorer = listing.explorer;
                             tab.nav.custom = false;
-                            if let Some(p) = tab.path.clone() {
-                                tab.nav.set_current(&p);
-                            }
+                            tab.nav.refresh(pairs, &self.marks, tab.path.as_deref());
                             w.filmstrip_target = tab.nav.index;
                             target = Some((*wid, i));
                         }
@@ -685,8 +734,19 @@ impl App {
                 }
             }
             Msg::Saved { tab: tab_id, path, result } => {
+                // the new file is written from pixels: put the rating back in
+                let from = self.windows.values().flat_map(|w| &w.tabs).find(|t| t.id == tab_id).and_then(|t| t.path.clone());
+                let mark = from.map(|p| self.marks.get(&p)).filter(|m| !m.is_none());
+                if let Some(m) = mark.filter(|_| result.is_ok()) {
+                    self.write_marks(vec![(path.clone(), m)]);
+                }
                 self.sh().loader.cache.remove(&path);
                 self.sh().thumbs.invalidate(&path);
+                for s in self.windows.values_mut().filter_map(|w| w.compare.as_mut()).flat_map(|c| &mut c.shots) {
+                    if s.path == path {
+                        s.reload();
+                    }
+                }
                 for w in self.windows.values_mut() {
                     if let Some(tab) = w.tabs.iter_mut().find(|t| t.id == tab_id) {
                         match &result {
@@ -694,10 +754,8 @@ impl App {
                                 if tab.path.as_deref() == Some(path.as_path()) {
                                     tab.edit.saved_pos = tab.edit.pos;
                                 }
-                                if let Some(e) = tab.nav.entries.iter_mut().find(|e| e.path == path) {
-                                    if let Some(ne) = crate::media::folder::Entry::from_path(&path) {
-                                        *e = ne;
-                                    }
+                                if let Some(e) = crate::media::folder::Entry::from_path(&path) {
+                                    tab.nav.replace(&path, &e);
                                 }
                                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                                 w.toast(tf("toast.saved", &[&name]), false);
@@ -739,10 +797,13 @@ impl App {
                 }
             }
             Msg::Gallery { key, items } => {
+                self.load_marks(items.clone());
+                let pairs = self.config.pair_raw;
                 for w in self.windows.values_mut() {
                     if let Overlay::Gallery(g) = &mut w.overlay {
                         if g.key == key {
-                            g.items = items.clone();
+                            g.nav.all = items.clone();
+                            g.nav.refresh(pairs, &self.marks, g.selected.as_deref());
                             g.loading = false;
                             w.request_redraw();
                         }
@@ -759,6 +820,16 @@ impl App {
                             w.request_redraw();
                         }
                     }
+                }
+            }
+            Msg::Marks { serial, read } => self.marks_arrived(serial, read),
+            Msg::Marked { path, result } => self.marked(path, result),
+            Msg::Histogram { window, key, data } => {
+                if let Some(w) = self.windows.get_mut(&window) {
+                    w.histogram.key = key;
+                    w.histogram.data = Some(data);
+                    w.histogram.busy = false;
+                    w.request_redraw();
                 }
             }
             Msg::FolderChanged(c) => self.folder_changed(c),
@@ -818,10 +889,8 @@ impl App {
                     for h in tab.history.iter_mut().filter(|h| *h == from) {
                         *h = to.clone();
                     }
-                    if let Some(e) = tab.nav.entries.iter_mut().find(|e| e.path == *from) {
-                        if let Some(ne) = crate::media::folder::Entry::from_path(to) {
-                            *e = ne;
-                        }
+                    if let Some(e) = crate::media::folder::Entry::from_path(to) {
+                        tab.nav.replace(from, &e);
                     }
                     // the image can be decoded again from its new name only
                     tab.reload = tab.image().is_some();
@@ -831,7 +900,7 @@ impl App {
         }
         // forget what was made from files that changed
         for (path, stat) in &c.files {
-            let known = |t: &Tab| t.nav.entries.iter().find(|e| e.path == *path).map(|e| (e.modified, e.size));
+            let known = |t: &Tab| t.nav.known(path).map(|e| (e.modified, e.size));
             // our own saves and events about attributes leave date and size as known
             let same = stat.is_some() && self.windows.values().flat_map(|w| &w.tabs).filter_map(known).all(|k| Some(k) == *stat);
             let listed = self.windows.values().flat_map(|w| &w.tabs).any(|t| known(t).is_some());
@@ -840,6 +909,11 @@ impl App {
                 sh.loader.invalidate(path);
                 sh.thumbs.invalidate(path);
                 self.pages.remove(path);
+                for s in self.windows.values_mut().filter_map(|w| w.compare.as_mut()).flat_map(|c| &mut c.shots) {
+                    if s.path == *path {
+                        s.reload();
+                    }
+                }
             }
             for wid in &wids {
                 for i in 0..self.windows[wid].tabs.len() {
@@ -856,7 +930,7 @@ impl App {
             }
         }
         // remember the new dates, so listing the folder again finds nothing new
-        for e in self.windows.values_mut().flat_map(|w| w.tabs.iter_mut()).flat_map(|t| t.nav.entries.iter_mut()) {
+        for e in self.windows.values_mut().flat_map(|w| w.tabs.iter_mut()).flat_map(|t| t.nav.all.iter_mut().chain(&mut t.nav.entries)) {
             if let Some(Some((modified, size))) = c.files.get(&e.path) {
                 e.modified = *modified;
                 e.size = *size;
@@ -875,10 +949,7 @@ impl App {
     fn current_file_gone(&mut self, wid: WindowId, idx: usize) {
         let Some(w) = self.windows.get_mut(&wid) else { return };
         let tab = &mut w.tabs[idx];
-        let pos = tab.nav.entries.iter().position(|e| Some(&e.path) == tab.path.as_ref());
-        if let Some(p) = pos {
-            tab.nav.entries.remove(p);
-        }
+        let pos = tab.path.clone().and_then(|p| tab.nav.remove(&p));
         // several files may have been deleted at once
         let after = pos.unwrap_or(0).min(tab.nav.entries.len());
         let (head, tail) = tab.nav.entries.split_at(after);
@@ -913,7 +984,7 @@ impl App {
                     let key = g.key.clone();
                     sh.loader.spawn_io(move || {
                         let l = crate::media::folder::list_sorted(&d, sort);
-                        Some(Msg::Gallery { key, items: l.entries.into_iter().map(|e| e.path).collect() })
+                        Some(Msg::Gallery { key, items: l.entries })
                     });
                 }
             }
@@ -928,6 +999,9 @@ impl App {
         if listing.entries.is_empty() && !listing.dir.is_dir() {
             return;
         }
+        // sidecars may have changed even when no photo did
+        self.load_marks(listing.entries.clone());
+        let pairs = self.config.pair_raw;
         let mut stale: Vec<PathBuf> = Vec::new();
         let mut touched: Vec<(WindowId, usize)> = Vec::new();
         for (wid, w) in self.windows.iter_mut() {
@@ -935,8 +1009,8 @@ impl App {
                 if tab.nav.custom || tab.nav.dir.as_ref() != Some(&listing.dir) {
                     continue;
                 }
-                let same = tab.nav.entries.len() == listing.entries.len()
-                    && tab.nav.entries.iter().zip(&listing.entries).all(|(a, b)| a.path == b.path && a.modified == b.modified && a.size == b.size);
+                let same = tab.nav.all.len() == listing.entries.len()
+                    && tab.nav.all.iter().zip(&listing.entries).all(|(a, b)| a.path == b.path && a.modified == b.modified && a.size == b.size);
                 if same {
                     continue;
                 }
@@ -944,23 +1018,21 @@ impl App {
                 let mut explorer = listing.explorer;
                 if tab.nav.explorer && !explorer {
                     // the Explorer window was closed: keep the order it gave us
-                    let order: Vec<PathBuf> = tab.nav.entries.iter().map(|e| e.path.clone()).collect();
+                    let order: Vec<PathBuf> = tab.nav.all.iter().map(|e| e.path.clone()).collect();
                     crate::media::folder::sort_entries(&mut entries, crate::media::folder::SortMode::default(), Some(&order));
                     explorer = true;
                 }
                 // without a watcher this is where changed files are noticed
-                let old: HashMap<&std::path::Path, _> = tab.nav.entries.iter().map(|e| (e.path.as_path(), (e.modified, e.size))).collect();
+                let old: HashMap<&std::path::Path, _> = tab.nav.all.iter().map(|e| (e.path.as_path(), (e.modified, e.size))).collect();
                 for e in &entries {
                     if old.get(e.path.as_path()).is_some_and(|o| *o != (e.modified, e.size)) && !stale.contains(&e.path) {
                         stale.push(e.path.clone());
                     }
                 }
                 let before = tab.nav.index;
-                tab.nav.entries = entries;
+                tab.nav.all = entries;
                 tab.nav.explorer = explorer;
-                if let Some(p) = tab.path.clone() {
-                    tab.nav.set_current(&p);
-                }
+                tab.nav.refresh(pairs, &self.marks, tab.path.as_deref());
                 if i == w.active && before != tab.nav.index {
                     w.filmstrip_target = tab.nav.index;
                 }

@@ -8,7 +8,7 @@ pub mod texture;
 pub use draw::{Adjust, DrawList};
 
 pub use text::{TextLayout, TextStyle, TextSystem};
-pub use texture::{GpuImage, GpuTexture, Uploader};
+pub use texture::{GpuImage, GpuTexture, PixelFormat, Uploader};
 
 use crate::geom::{Color, Rect};
 use draw::{Cmd, ShapeInstance};
@@ -323,7 +323,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&mip_bgl)],
             immediate_size: 0,
         });
-        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mip_pipeline = |format: PixelFormat| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mip"),
             layout: Some(&mip_layout),
             vertex: wgpu::VertexState {
@@ -336,7 +336,7 @@ impl Renderer {
                 module: &mip_sh,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: format.wgpu(),
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -403,7 +403,8 @@ impl Renderer {
                 max_texture,
                 texture_bgl,
                 mip_bgl,
-                mip_pipeline,
+                mip_pipeline: mip_pipeline(PixelFormat::Rgba8),
+                mip_pipeline10: mip_pipeline(PixelFormat::Rgb10),
                 sampler_linear,
                 sampler_nearest,
                 sampler_mip,
@@ -618,6 +619,9 @@ impl Renderer {
                 }
                 if cubes[i].is_some() {
                     flags |= 8;
+                }
+                if d.clipping {
+                    flags |= 16;
                 }
                 let u = ImageUniform {
                     origin: [d.origin.x, d.origin.y],
