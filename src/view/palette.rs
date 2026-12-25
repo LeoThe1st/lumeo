@@ -521,9 +521,11 @@ pub fn palette(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, p: &mut Palett
         if let Some(c) = it.command {
             cx.run(move |app, wid| {
                 let w = app.windows.get_mut(&wid).unwrap();
-                w.overlay = Overlay::None;
-                if !(c.on_selection() || c.above_dialogs()) {
-                    w.behind = None; // it is about the open photo
+                // the gallery under the palette may be back by now
+                let for_gallery = matches!(w.overlay, Overlay::Gallery(_)) && (c.on_selection() || c.above_dialogs());
+                if !for_gallery {
+                    w.overlay = Overlay::None;
+                    w.behind = None;
                 }
                 app.exec(wid, c);
             });
