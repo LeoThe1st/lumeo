@@ -33,6 +33,7 @@ pub fn content(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         return;
     }
     let loading_for = w.tab().load_started.elapsed();
+    let view = w.tab().view;
     match &w.tab().content {
         Content::Empty => welcome(ui, cx, w, r),
         Content::Loading => {
@@ -61,6 +62,10 @@ pub fn content(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         Content::Image(_) => image_view(ui, cx, w, r),
         Content::Media(_) => media_view(ui, cx, w, r),
     }
+    if w.tab().view != view {
+        // input is handled after drawing: show the new zoom
+        ui.st.wants_redraw = true;
+    }
 }
 
 /// Interaction on content that shows no media: wheel navigation and the context menu.
@@ -68,6 +73,9 @@ fn background_interact(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     let resp = ui.interact(r, id("content.bg"));
     if resp.hovered && ui.inp.wheel.y.abs() > 0.0 && !ui.inp.ctrl() {
         cx.cmd(if ui.inp.wheel.y > 0.0 { Command::Prev } else { Command::Next });
+    }
+    if let (_, Some(forward)) = ui.touch_swipe(r) {
+        cx.cmd(if forward { Command::Next } else { Command::Prev });
     }
     if resp.right_clicked {
         open_context_menu(ui, cx, w);
@@ -255,7 +263,13 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     let Some((iw, ih)) = tab.display_size() else { return };
     tab.view.clamp(iw, ih, vp);
     let zoom = tab.view.effective(iw, ih, vp);
-    let ir = tab.view.image_rect(iw, ih, vp);
+    // leafing through with a finger pulls the photo along
+    let swipe = tab.edit.mode != EditMode::Select && tab.edit.selection.is_none() && !tab.view.can_pan(iw, ih, vp);
+    let (pulled, turn) = if swipe { ui.touch_swipe(vp) } else { (0.0, None) };
+    if let Some(forward) = turn {
+        cx.cmd(if forward { Command::Next } else { Command::Prev });
+    }
+    let ir = tab.view.image_rect(iw, ih, vp).translate(vec2(pulled, 0.0));
     let img = tab.image().unwrap();
     let has_alpha = img.display.info.has_alpha;
     let preview = img.source.preview;
@@ -318,6 +332,10 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     }
     if resp.hovered && ui.inp.wheel.x != 0.0 && tab.view.can_pan(iw, ih, vp) {
         tab.view.pan(vec2(ui.inp.wheel.x * ui.sp(40.0), 0.0), iw, ih, vp);
+    }
+    if let Some(p) = ui.touch_pinch(vp) {
+        tab.view.pan(p.pan, iw, ih, vp);
+        tab.view.zoom_by(p.factor, p.center, iw, ih, vp);
     }
     let img_pt = tab.view.screen_to_image(m, iw, ih, vp);
     // press: decide the gesture
@@ -616,6 +634,9 @@ fn reading(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
             if resp.hovered && ui.inp.wheel.y != 0.0 {
                 go(cx, ui.inp.wheel.y < 0.0);
             }
+            if let (_, Some(forward)) = ui.touch_swipe(r) {
+                go(cx, forward != rtl);
+            }
             if resp.right_clicked {
                 open_context_menu(ui, cx, w);
             }
@@ -649,6 +670,7 @@ fn reading(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
             if resp.dragging && !resp.pressed {
                 tab.reading_scroll -= resp.drag_delta.y;
             }
+            tab.reading_scroll -= ui.touch_scroll(r);
             // first frame: scroll to current page
             if tab.reading_scroll == 0.0 && idx > 0 {
                 tab.reading_scroll = heights[..idx].iter().map(|h| h + gap).sum::<f32>() + 0.01;
@@ -721,7 +743,15 @@ fn media_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     if let Some((vw, vh)) = size.filter(|_| st.has_video) {
         let view = &mut tab.view;
         view.clamp(vw, vh, vp);
-        let r = view.image_rect(vw, vh, vp);
+        if let Some(p) = ui.touch_pinch(vp) {
+            view.pan(p.pan, vw, vh, vp);
+            view.zoom_by(p.factor, p.center, vw, vh, vp);
+        }
+        let (pulled, turn) = if view.can_pan(vw, vh, vp) { (0.0, None) } else { ui.touch_swipe(vp) };
+        if let Some(forward) = turn {
+            cx.cmd(if forward { Command::Next } else { Command::Prev });
+        }
+        let r = view.image_rect(vw, vh, vp).translate(vec2(pulled, 0.0));
         let m = tab.media_mut().unwrap();
         // Render at displayed size, capped at native resolution. The graphics
         // card also enlarges, better than stretching the texture would, but
@@ -878,6 +908,7 @@ fn audio_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect, st: &crate::media
         if lresp.hovered && ui.inp.wheel.y != 0.0 {
             w.audio_list_scroll -= ui.inp.wheel.y * row * 2.0;
         }
+        w.audio_list_scroll -= ui.touch_scroll(body);
         w.audio_list_scroll = w.audio_list_scroll.clamp(0.0, (content_h - body.h()).max(0.0));
         ui.dl.push_clip(body);
         let cur = w.tab().nav.index;

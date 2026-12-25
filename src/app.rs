@@ -113,7 +113,12 @@ pub struct App {
     pub pages: HashMap<PathBuf, (Arc<crate::gfx::GpuImage>, Instant)>,
     pub profiler: Option<Profiler>,
     pub first_frame_done: bool,
+    pub test_touch: bool,
     pub updates: crate::update::Updates,
+    /// Start again after the end.
+    pub restart: bool,
+    /// Tabs from before a restart.
+    pub session: Option<crate::install::Session>,
     pub watcher: Option<FolderWatcher>,
     pub awake: Awake,
     pub marks: crate::media::marks::Marks,
@@ -160,7 +165,10 @@ impl App {
             pages: HashMap::new(),
             profiler: std::env::var_os("LUMEO_PROFILE").map(|_| Profiler::default()),
             first_frame_done: false,
+            test_touch: std::env::var_os("LUMEO_TEST_TOUCH").is_some(),
             updates: Default::default(),
+            restart: false,
+            session: None,
             watcher: None,
             awake: Awake::Normal,
         }
@@ -333,6 +341,12 @@ impl App {
         if target == OpenTarget::NewWindow {
             self.new_windows.push((None, paths));
             return;
+        }
+        if target == OpenTarget::Replace {
+            let again = paths.clone();
+            if self.keep_edits(wid, move |app, wid| app.open_paths(wid, again, target)) {
+                return;
+            }
         }
         let Some(win) = self.windows.get_mut(&wid) else { return };
         let idx = match target {
@@ -541,23 +555,29 @@ impl App {
         }
     }
 
+    /// Unsaved edits of the tab shown: ask, and go on with `then` if they may
+    /// be lost. False: there are none.
+    pub fn keep_edits(&mut self, wid: WindowId, then: impl FnOnce(&mut App, WindowId) + 'static) -> bool {
+        let Some(w) = self.windows.get_mut(&wid).filter(|w| w.tab().edit.dirty()) else { return false };
+        let yes = Action::run(move |app, wid| {
+            if let Some(w) = app.windows.get_mut(&wid) {
+                w.tab_mut().edit.reset();
+            }
+            then(app, wid);
+        });
+        w.overlay = Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").to_string(), yes: Some(yes) });
+        w.request_redraw();
+        true
+    }
+
     pub fn navigate(&mut self, wid: WindowId, delta: i32, same_type: bool) {
         let wrap = self.config.wrap_navigation;
+        if self.keep_edits(wid, move |app, wid| app.navigate(wid, delta, same_type)) {
+            return;
+        }
         let Some(w) = self.windows.get_mut(&wid) else { return };
         let idx = w.active;
         let tab = &w.tabs[idx];
-        if tab.edit.dirty() {
-            // keep edits: ask
-            let yes = Action::run(move |app, wid| {
-                if let Some(w) = app.windows.get_mut(&wid) {
-                    w.tab_mut().edit.reset();
-                }
-                app.navigate(wid, delta, same_type);
-            });
-            w.overlay = Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").to_string(), yes: Some(yes) });
-            w.request_redraw();
-            return;
-        }
         let group = if same_type { tab.kind.map(|k| k.group()) } else { None };
         let tab = &mut w.tabs[idx];
         let next = match &w.compare {
@@ -594,18 +614,11 @@ impl App {
         if w.tab().path.as_ref() == Some(&path) {
             return;
         }
-        if w.tab().edit.dirty() {
-            let yes = Action::run(move |app, wid| {
-                if let Some(w) = app.windows.get_mut(&wid) {
-                    w.tab_mut().edit.reset();
-                }
-                app.go_to(wid, path);
-            });
-            w.overlay = Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").to_string(), yes: Some(yes) });
-            w.request_redraw();
+        let next = path.clone();
+        if self.keep_edits(wid, move |app, wid| app.go_to(wid, next)) {
             return;
         }
-        let idx = w.active;
+        let Some(idx) = self.windows.get(&wid).map(|w| w.active) else { return };
         self.load_into_tab(wid, idx, path, false);
     }
 
@@ -778,6 +791,8 @@ impl App {
                 }
             }
             Msg::Update(result) => self.update_checked(result),
+            Msg::UpdateProgress(p) => self.update_progress(p),
+            Msg::UpdateReady(result) => self.update_ready(result),
             Msg::Toast { text, error } => {
                 if let Some(id) = self.target_window() {
                     if let Some(w) = self.windows.get_mut(&id) {
@@ -1359,6 +1374,32 @@ impl App {
         next_wake
     }
 
+    /// For tests (`LUMEO_TEST_TOUCH`): the left mouse button is a finger, and
+    /// the middle one leaves another finger where it was pressed.
+    fn mouse_as_finger(&mut self, wid: WindowId, event: WindowEvent) -> Option<WindowEvent> {
+        use winit::event::{DeviceId, Touch, TouchPhase};
+        if !self.test_touch {
+            return Some(event);
+        }
+        let w = self.windows.get_mut(&wid)?;
+        let touch = |phase, id, p: crate::geom::Vec2| {
+            let location = winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64);
+            Some(WindowEvent::Touch(Touch { device_id: DeviceId::dummy(), phase, location, force: None, id }))
+        };
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                w.test_finger = vec2(position.x as f32, position.y as f32);
+                touch(TouchPhase::Moved, 0, w.test_finger)
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let id = if button == MouseButton::Left { 0 } else { 1 };
+                touch(if state == ElementState::Pressed { TouchPhase::Started } else { TouchPhase::Ended }, id, w.test_finger)
+            }
+            WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => None,
+            e => Some(e),
+        }
+    }
+
     fn redraw(&mut self, wid: WindowId) {
         if self.sh.is_none() {
             return;
@@ -1372,6 +1413,13 @@ impl App {
             }
             self.navigate(wid, 1, false);
         }
+        if let Some(w) = self.windows.get_mut(&wid) {
+            let scale = w.scale();
+            if w.touch.step(&mut w.input, Instant::now(), scale) {
+                // fingers don't hit the same spot twice
+                w.count_click(24.0 * scale);
+            }
+        }
         let more_thumbs = {
             let sh = self.sh.as_mut().unwrap();
             sh.thumbs.begin_frame();
@@ -1380,7 +1428,7 @@ impl App {
         let t_build = Instant::now();
         let next_wake = self.sync_content(wid);
         let (dl, actions, clear) = crate::view::build_frame(self, wid);
-        let ui_wake = self.windows.get(&wid).and_then(|w| w.ui.wake_at);
+        let ui_wake = self.windows.get(&wid).and_then(|w| w.ui.wake_at.into_iter().chain(w.touch.wake_at()).min());
         let next_wake = match (next_wake, ui_wake) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1396,7 +1444,7 @@ impl App {
         w.frame_now = false;
         w.input.end_frame();
         w.dirty = false;
-        let wants = !w.hidden && (w.ui.wants_redraw || more_thumbs || !ok);
+        let wants = !w.hidden && (w.ui.wants_redraw || w.touch.busy() || more_thumbs || !ok);
         if ok && !self.first_frame_done {
             self.first_frame_done = true;
             crate::startup_mark("first frame");
@@ -1471,7 +1519,22 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let pending = std::mem::take(&mut self.pending_open);
-        let Some(wid) = self.create_window(el, None) else { return };
+        let Some(mut wid) = self.create_window(el, None) else { return };
+        if let Some(s) = self.session.take() {
+            for (n, (files, shown)) in s.windows.into_iter().enumerate() {
+                if n > 0 {
+                    let Some(id) = self.create_window(el, None) else { break };
+                    wid = id;
+                }
+                for f in files {
+                    self.open_paths(wid, vec![f], OpenTarget::NewTab);
+                }
+                self.switch_tab(wid, shown);
+            }
+        }
+        if self.updates.installed {
+            self.toast(wid, tf("update.done", &[env!("CARGO_PKG_VERSION")]), false);
+        }
         for (paths, _) in pending {
             if !paths.is_empty() {
                 self.open_paths(wid, paths, OpenTarget::Replace);
@@ -1504,6 +1567,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let scale = self.windows[&wid].scale();
+        let Some(event) = self.mouse_as_finger(wid, event) else { return };
         match event {
             WindowEvent::CloseRequested => {
                 self.close_window(el, wid);
@@ -1590,11 +1654,28 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 w.input.mouse = p;
                 w.input.mouse_inside = true;
+                w.input.touch = false;
                 w.last_mouse_move = Instant::now();
                 if !w.cursor_visible {
                     w.cursor_visible = true;
                     w.window.set_cursor_visible(true);
                 }
+            }
+            WindowEvent::Touch(tc) => {
+                use crate::ui::touch::Phase;
+                use winit::event::TouchPhase;
+                let w = self.windows.get_mut(&wid).unwrap();
+                let phase = match tc.phase {
+                    TouchPhase::Started => Phase::Started,
+                    TouchPhase::Moved => Phase::Moved,
+                    TouchPhase::Ended => Phase::Ended,
+                    TouchPhase::Cancelled => Phase::Cancelled,
+                };
+                let p = vec2(tc.location.x as f32, tc.location.y as f32);
+                w.touch.event(phase, tc.id, p, Instant::now(), scale, |p| w.ui.under_finger(p));
+                w.last_mouse_move = Instant::now();
+                w.cursor_visible = true;
+                self.last_active = Some(wid);
             }
             WindowEvent::CursorEntered { .. } => self.windows.get_mut(&wid).unwrap().input.mouse_inside = true,
             WindowEvent::CursorLeft { .. } => self.windows.get_mut(&wid).unwrap().input.mouse_inside = false,
@@ -1614,15 +1695,7 @@ impl ApplicationHandler<UserEvent> for App {
                         w.input.down[i] = true;
                         w.input.pressed[i] = true;
                         if b == Btn::Left {
-                            let now = Instant::now();
-                            let (t0, p0, n) = w.last_click;
-                            let close = (w.input.mouse - p0).len() < 6.0 * scale;
-                            if now - t0 < Duration::from_millis(450) && close && n == 1 {
-                                w.input.double_click = true;
-                                w.last_click = (now, w.input.mouse, 2);
-                            } else {
-                                w.last_click = (now, w.input.mouse, 1);
-                            }
+                            w.count_click(6.0 * scale);
                         }
                     }
                     ElementState::Released => {

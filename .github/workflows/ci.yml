@@ -39,6 +39,15 @@ jobs:
           Copy-Item libmpv/libmpv-2.dll dist/lumeo/
           Copy-Item README.md, LICENSE dist/lumeo/
           Compress-Archive dist/lumeo/* dist/lumeo-windows-x64.zip
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          $icon = Get-ChildItem target/release/build/lumeo-*/out/lumeo.ico | Sort-Object LastWriteTime | Select-Object -Last 1
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc /Q "/DVersion=$version" "/DSource=$PWD\dist\lumeo" "/DIcon=$($icon.FullName)" /O"$PWD\dist" installer\lumeo.iss
+          if ($LASTEXITCODE) { throw "ISCC failed" }
+          Get-Item dist/lumeo-windows-x64-setup.exe
       - name: Smoke test
         shell: pwsh
         run: |
@@ -67,6 +76,38 @@ jobs:
           # the real address; not a reason to fail when GitHub refuses the runner
           (& dist/lumeo/lumeo.exe --check-update | Out-String) | Write-Host
           exit 0
+      - name: Installer and self-update test
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\Lumeo"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0C6E5B-6E0A-4E0B-9C57-1F6E5D0B7A41}_is1'
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Lumeo.lnk"
+          $p = Start-Process dist/lumeo-windows-x64-setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /LOG=install.log' -PassThru -Wait
+          if ($p.ExitCode) { Get-Content install.log; throw "setup: exit code $($p.ExitCode)" }
+          & "$app\lumeo.exe" --version | Out-String | Write-Host
+          if (-not (Test-Path $link)) { throw "no shortcut" }
+          Get-ItemProperty $key | Format-List DisplayName, DisplayVersion, InstallLocation
+
+          # the installed program updates itself while a video is open
+          python tests/update_install.py $app tests/media/turned.mp4
+          if ($LASTEXITCODE) { throw "self-update failed" }
+          $shown = (Get-ItemProperty $key).DisplayVersion
+          if ($shown -ne '99.0.0') { throw "the list of programs still shows $shown" }
+
+          $p = Start-Process "$app\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -PassThru -Wait
+          Start-Sleep 5
+          Get-ChildItem $app -Recurse -ErrorAction SilentlyContinue | Write-Host
+          if ((Test-Path "$app\lumeo.exe") -or (Test-Path $link) -or (Test-Path $key)) { throw "not uninstalled" }
+      - name: Touch test
+        run: |
+          python -m pip install --quiet pillow
+          python tests/touch_check.py dist/lumeo/lumeo.exe touch-test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: touch-test
+          path: touch-test
+          retention-days: 7
       - name: Video test
         run: |
           python -m pip install --quiet pillow
@@ -101,7 +142,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: lumeo-windows-x64
-          path: dist/lumeo-windows-x64.zip
+          path: |
+            dist/lumeo-windows-x64.zip
+            dist/lumeo-windows-x64-setup.exe
 
   linux:
     runs-on: ubuntu-latest
@@ -136,15 +179,17 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           zip="dist/lumeo-$TAG-windows-x64.zip"
+          setup="dist/lumeo-$TAG-windows-x64-setup.exe"
           mv dist/lumeo-windows-x64.zip "$zip"
+          mv dist/lumeo-windows-x64-setup.exe "$setup"
           # Release notes come from the annotated tag's message body.
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           git tag -l --format='%(contents:body)' "$TAG" > notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$zip" --clobber
+            gh release upload "$TAG" "$zip" "$setup" --clobber
             gh release edit "$TAG" --draft=false --latest
           elif grep -q '[^[:space:]]' notes.md; then
-            gh release create "$TAG" "$zip" --title "Lumeo $TAG" --notes-file notes.md --verify-tag
+            gh release create "$TAG" "$zip" "$setup" --title "Lumeo $TAG" --notes-file notes.md --verify-tag
           else
-            gh release create "$TAG" "$zip" --title "Lumeo $TAG" --generate-notes --verify-tag
+            gh release create "$TAG" "$zip" "$setup" --title "Lumeo $TAG" --generate-notes --verify-tag
           fi

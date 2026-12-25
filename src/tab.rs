@@ -56,7 +56,7 @@ pub enum Content {
     Error(String),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewState {
     pub fit: bool,
     pub zoom: f32,

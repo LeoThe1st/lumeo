@@ -272,8 +272,15 @@ pub fn title_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
             if ui.inp.double_click {
                 let m = !w.window.is_maximized();
                 w.window.set_maximized(m);
-            } else {
+            } else if !ui.inp.touch {
                 let _ = w.window.drag_window();
+            }
+        }
+        // Windows moves windows with the mouse only
+        if ui.inp.touch && resp.dragging && !resp.pressed && !w.window.is_maximized() {
+            let d = ui.inp.mouse - ui.st.press_pos;
+            if let Ok(p) = w.window.outer_position() {
+                w.window.set_outer_position(winit::dpi::PhysicalPosition::new(p.x + d.x.round() as i32, p.y + d.y.round() as i32));
             }
         }
         if resp.right_clicked {
@@ -348,7 +355,7 @@ pub fn resize_edges(ui: &mut Ui, w: &mut Win) {
     let s = ui.screen();
     let e = ui.sp(5.0);
     let m = ui.inp.mouse;
-    if !ui.inp.mouse_inside || ui.st.active.is_some() {
+    if !ui.inp.mouse_inside || ui.inp.touch || ui.st.active.is_some() {
         return;
     }
     let left = m.x < s.x0 + e;
@@ -560,6 +567,7 @@ pub fn filmstrip(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         let d = if ui.inp.wheel.x.abs() > ui.inp.wheel.y.abs() { ui.inp.wheel.x } else { ui.inp.wheel.y };
         w.filmstrip_scroll -= d * step * if ui.inp.wheel_precise { 1.0 } else { 1.5 };
     }
+    w.filmstrip_scroll -= ui.touch_scroll_x(r);
     w.filmstrip_scroll = w.filmstrip_scroll.clamp(0.0, (total - r.w() + pad * 2.0).max(0.0));
     let x0 = if total < r.w() { r.center().x - total / 2.0 } else { r.x0 + pad - w.filmstrip_scroll };
     let first = (((r.x0 - x0) / step).floor().max(0.0)) as usize;
@@ -622,18 +630,26 @@ pub fn filmstrip(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
 
 /// "Lumeo 1.2.3 is out" in the corner, until it is answered.
 pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
-    let crate::update::Status::Found(rel) = &cx.updates.status else { return };
+    use crate::update::Status;
     if !cx.updates.notice {
         return;
     }
+    let (rel, text, first, second, progress) = match &cx.updates.status {
+        Status::Found(r) => {
+            let get = if cx.updates.automatic(r) { "update.install" } else { "update.download" };
+            (r, "update.found", t("update.news"), Some(t(get)), None)
+        }
+        Status::Loading(r, p) => (r, "update.loading", t("update.cancel"), None, Some(*p)),
+        Status::Ready(r) => (r, "update.ready", t("update.later"), Some(t("update.restart")), None),
+        _ => return,
+    };
     let th = ui.th.clone();
     let pad = ui.sp(14.0);
-    let text = ui.layout(&t("update.found").replace("{}", &rel.version), ui.font(13.5).bold());
-    let news = ui.layout(t("update.news"), ui.font(13.0));
-    let get = ui.layout(t("update.download"), ui.font(13.0));
-    let (nw, gw) = (news.w + ui.sp(26.0), get.w + ui.sp(26.0));
+    let text = ui.layout(&t(text).replace("{}", &rel.version), ui.font(13.5).bold());
+    let mut width = |s: &str| ui.layout(s, ui.font(13.0)).w + ui.sp(26.0);
+    let (w1, w2) = (width(first), second.map_or(0.0, &mut width));
     let x = ui.sp(26.0);
-    let wdt = (text.w + x + ui.sp(8.0)).max(nw + gw + ui.sp(8.0)) + pad * 2.0;
+    let wdt = (text.w + x + ui.sp(8.0)).max(w1 + w2 + ui.sp(8.0)).max(ui.sp(230.0)) + pad * 2.0;
     let h = ui.sp(92.0);
     if area.w() < wdt + pad * 2.0 || area.h() < h + pad * 2.0 {
         return;
@@ -643,16 +659,40 @@ pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
     ui.dl.shadow(r.translate(vec2(0.0, 2.0)), ui.sp(10.0), ui.sp(18.0), th.shadow.alpha(0.6));
     ui.dl.rect_border(r, th.surface, ui.sp(10.0), 1.0, th.border);
     ui.dl.text_layout(&text, vec2(r.x0 + pad, r.y0 + pad), th.text);
-    let c = Rect::from_xywh(r.x1 - x - ui.sp(8.0), r.y0 + ui.sp(9.0), x, x);
-    if ui.icon_button(c, id("update.skip"), Icon::Close, t("update.skip")).clicked {
-        cx.run(|app, _| app.skip_update());
-    }
     let (bh, y) = (ui.sp(30.0), r.y1 - pad - ui.sp(30.0));
-    if ui.button(Rect::from_xywh(r.x1 - pad - gw, y, gw, bh), id("update.download"), t("update.download"), true).clicked {
-        cx.run(|app, wid| app.download_update(wid));
+    let b2 = Rect::from_xywh(r.x1 - pad - w2, y, w2, bh);
+    let b1 = Rect::from_xywh(if second.is_some() { b2.x0 - ui.sp(8.0) } else { r.x1 - pad } - w1, y, w1, bh);
+    let clicked1 = ui.button(b1, id("update.first"), first, false).clicked;
+    let clicked2 = second.is_some_and(|s| ui.button(b2, id("update.second"), s, true).clicked);
+    if let Some(p) = progress {
+        let bar = Rect::new(r.x0 + pad, b1.center().y - ui.sp(2.0), b1.x0 - pad, b1.center().y + ui.sp(2.0));
+        ui.dl.rect(bar, th.border, ui.sp(2.0));
+        ui.dl.rect(Rect::new(bar.x0, bar.y0, bar.x0 + bar.w() * p, bar.y1), th.accent, ui.sp(2.0));
     }
-    if ui.button(Rect::from_xywh(r.x1 - pad - gw - ui.sp(8.0) - nw, y, nw, bh), id("update.news"), t("update.news"), false).clicked {
-        crate::platform::open_url(&rel.page);
+    match &cx.updates.status {
+        Status::Found(_) => {
+            let c = Rect::from_xywh(r.x1 - x - ui.sp(8.0), r.y0 + ui.sp(9.0), x, x);
+            if ui.icon_button(c, id("update.skip"), Icon::Close, t("update.skip")).clicked {
+                cx.run(|app, _| app.skip_update());
+            }
+            if clicked1 {
+                crate::platform::open_url(&rel.page);
+            }
+            if clicked2 {
+                cx.run(|app, wid| app.get_update(wid));
+            }
+        }
+        Status::Loading(..) if clicked1 => cx.run(|app, _| app.cancel_update()),
+        Status::Ready(_) => {
+            if clicked1 {
+                // it is installed when the program ends
+                cx.run(|app, _| app.updates.notice = false);
+            }
+            if clicked2 {
+                cx.run(|app, wid| app.restart_updated(wid));
+            }
+        }
+        _ => {}
     }
 }
 

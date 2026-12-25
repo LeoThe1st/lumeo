@@ -255,6 +255,7 @@ fn info_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, mut r: Rect, hovered: bool)
     if hovered && ui.inp.wheel.y != 0.0 {
         scroll -= ui.inp.wheel.y * ui.sp(40.0);
     }
+    scroll -= ui.touch_scroll(r);
     scroll = scroll.clamp(0.0, (total - r.h()).max(0.0));
     ui.dl.push_clip(r);
     let mut y = r.y0 + ui.sp(4.0) - scroll;

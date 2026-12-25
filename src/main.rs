@@ -12,6 +12,7 @@ mod geom;
 mod gfx;
 mod i18n;
 mod icon_art;
+mod install;
 mod instance;
 mod logging;
 mod media;
@@ -40,8 +41,11 @@ pub fn app_icon() -> Option<winit::window::Icon> {
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
+    install::home();
     let mut new_window = false;
     let mut paths: Vec<PathBuf> = Vec::new();
+    let mut after_update = false;
+    let mut old_pid: Option<u32> = None;
     for a in std::env::args_os().skip(1) {
         let s = a.to_string_lossy();
         match s.as_ref() {
@@ -64,6 +68,9 @@ fn main() {
                 println!("lumeo {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
+            // the old program, which must end before this one can take over
+            "--after-update" => after_update = true,
+            pid if after_update && old_pid.is_none() && pid.bytes().all(|b| b.is_ascii_digit()) => old_pid = pid.parse().ok(),
             "--check-update" => std::process::exit(if update::print() { 0 } else { 1 }),
             "--help" | "-h" => {
                 println!("Usage: lumeo [--new-window] [--register | --unregister | --check-update] [FILES OR FOLDERS...]");
@@ -77,10 +84,14 @@ fn main() {
         .into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
+    if let Some(pid) = old_pid {
+        platform::wait_for_exit(pid, std::time::Duration::from_secs(10));
+    }
     let single = std::env::var_os("LUMEO_MULTI_INSTANCE").is_none();
     if single && instance::forward(&paths, new_window) {
         return;
     }
+    platform::announce_running();
     startup_mark("single-instance check");
     let event_loop = match winit::event_loop::EventLoop::<app::UserEvent>::with_user_event().build() {
         Ok(e) => e,
@@ -95,12 +106,27 @@ fn main() {
         instance::serve(proxy.clone());
     }
     let mut app = app::App::new(proxy, paths, new_window);
+    app.updates.installed = install::finish();
+    if after_update {
+        app.session = install::Session::take();
+    }
     startup_mark("config");
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run_app(&mut app)));
     // ratings still waiting to be written
     media::marks::flush(|_, _| {});
     match run {
-        Ok(Ok(())) => log::info!("exit"),
+        Ok(Ok(())) => {
+            if let Some(version) = app.updates.ready() {
+                match install::apply(version) {
+                    Ok(()) => log::info!("updated to {version}"),
+                    Err(e) => log::error!("update: {e}"),
+                }
+            }
+            if app.restart {
+                install::restart();
+            }
+            log::info!("exit")
+        }
         Ok(Err(e)) => log::error!("event loop: {e}"),
         Err(_) => {
             // the panic hook has already written the details to the log

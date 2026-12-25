@@ -180,6 +180,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
     if ui.mouse_over(grid_r) && ui.inp.wheel.y != 0.0 {
         g.scroll -= ui.inp.wheel.y * if ui.inp.wheel_precise { ui.sp(40.0) } else { ch * 0.6 };
     }
+    g.scroll -= ui.touch_scroll(grid_r);
     // keyboard: arrows move the selection, Enter opens it
     let path_at = |i: usize| -> &PathBuf { if i < subs.len() { &subs[i] } else { &items[i - subs.len()].path } };
     let mut sel_idx = g.selected.as_ref().and_then(|s| (0..n).find(|&i| path_at(i) == s));
@@ -365,6 +366,7 @@ fn settings(ui: &mut Ui, cx: &mut Cx, area: Rect, scroll: &mut f32) -> bool {
     if resp.hovered && ui.inp.wheel.y != 0.0 {
         *scroll -= ui.inp.wheel.y * ui.sp(50.0);
     }
+    *scroll -= ui.touch_scroll(body);
     let pad = ui.sp(22.0);
     let x = body.x0 + pad;
     let wdt = body.w() - pad * 2.0;
@@ -555,6 +557,7 @@ fn shortcuts(ui: &mut Ui, cx: &mut Cx, area: Rect, s: &mut crate::window::Shortc
     if resp.hovered && ui.inp.wheel.y != 0.0 {
         s.scroll -= ui.inp.wheel.y * row * 2.0;
     }
+    s.scroll -= ui.touch_scroll(list);
     s.scroll = s.scroll.clamp(0.0, (content_h - list.h()).max(0.0));
     ui.dl.push_clip(list);
     let mut new_bindings: Option<(Command, Option<Vec<String>>)> = None;
@@ -650,9 +653,18 @@ fn about(ui: &mut Ui, cx: &mut Cx, area: Rect) -> bool {
     use crate::update::Status;
     match &cx.updates.status {
         Status::Found(rel) => {
-            let label = format!("{} {}", t("update.download"), rel.version);
-            if ui.button(b, id("about.download"), &label, true).clicked {
-                cx.run(|app, wid| app.download_update(wid));
+            let get = if cx.updates.automatic(rel) { "update.installVersion" } else { "update.downloadVersion" };
+            if ui.button(b, id("about.download"), &t(get).replace("{}", &rel.version), true).clicked {
+                cx.run(|app, wid| app.get_update(wid));
+            }
+        }
+        Status::Loading(_, p) => {
+            let text = format!("{} {:.0}%", t("update.loadingShort"), p * 100.0);
+            ui.text_in(b, &text, ui.font(13.0), th.text_dim, Align::Center);
+        }
+        Status::Ready(_) => {
+            if ui.button(b, id("about.restart"), t("update.restart"), true).clicked {
+                cx.run(|app, wid| app.restart_updated(wid));
             }
         }
         Status::Checking => {

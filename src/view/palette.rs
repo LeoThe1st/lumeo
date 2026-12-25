@@ -462,6 +462,14 @@ pub fn palette(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, p: &mut Palett
     if resp.hovered && ui.inp.wheel.y != 0.0 {
         p.scroll -= ui.inp.wheel.y * row * 2.0;
     }
+    let pulled = ui.touch_scroll(lr);
+    if pulled != 0.0 && n > 0 {
+        // the list follows the selection, so take that along
+        p.scroll = (p.scroll - pulled).clamp(0.0, (n as f32 * row - lr.h()).max(0.0));
+        let first = (p.scroll / row).ceil() as usize;
+        let last = (((p.scroll + lr.h()) / row).floor() as usize).saturating_sub(1).max(first);
+        p.selected = p.selected.clamp(first, last).min(n - 1);
+    }
     p.scroll = p.scroll.clamp(0.0, (n as f32 * row - lr.h()).max(0.0));
     ui.dl.push_clip(lr);
     let mut chosen: Option<(usize, bool)> = None;

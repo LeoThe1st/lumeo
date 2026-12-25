@@ -182,6 +182,8 @@ pub struct Win {
     pub filmstrip_scroll: f32,
     pub filmstrip_target: Option<usize>,
     pub last_click: (Instant, Vec2, u8),
+    pub touch: crate::ui::touch::Touch,
+    pub test_finger: Vec2,
     pub dirty: bool,
     pub ime_allowed: bool,
     pub closing: bool,
@@ -232,6 +234,8 @@ impl Win {
             filmstrip_scroll: 0.0,
             filmstrip_target: None,
             last_click: (Instant::now(), Vec2::ZERO, 0),
+            touch: Default::default(),
+            test_finger: Vec2::ZERO,
             dirty: true,
             ime_allowed: false,
             closing: false,
@@ -281,6 +285,16 @@ impl Win {
 
     pub fn scale(&self) -> f32 {
         self.window.scale_factor() as f32
+    }
+
+    /// The left button went down: is this a double click? `near`: how far
+    /// apart the two may be.
+    pub fn count_click(&mut self, near: f32) {
+        let now = Instant::now();
+        let (t0, p0, n) = self.last_click;
+        let again = n == 1 && now - t0 < std::time::Duration::from_millis(450) && (self.input.mouse - p0).len() < near;
+        self.input.double_click |= again;
+        self.last_click = (now, self.input.mouse, if again { 2 } else { 1 });
     }
 
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {

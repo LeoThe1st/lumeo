@@ -426,6 +426,16 @@ impl App {
             Overlay::Gallery(g) if g.folder.is_some() => g.nav.filter,
             _ => Filter::default(),
         };
+        if target == OpenTarget::Replace {
+            let (p, f) = (path.clone(), filter.clone());
+            if self.keep_edits(wid, move |app, wid| app.open_filtered(wid, p, f, target)) {
+                return;
+            }
+        }
+        self.open_filtered(wid, path, filter, target);
+    }
+
+    fn open_filtered(&mut self, wid: WindowId, path: PathBuf, filter: Filter, target: OpenTarget) {
         self.open_paths(wid, vec![path], target);
         let pairs = self.config.pair_raw;
         let Some(w) = self.windows.get_mut(&wid) else { return };

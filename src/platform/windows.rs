@@ -641,8 +641,8 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Fetch a small file with the system's proxy settings and certificates.
-pub fn http_get(url: &str, agent: &str) -> Result<Vec<u8>, String> {
+/// Fetch a file with the system's proxy settings and certificates.
+pub fn http_fetch(url: &str, agent: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
     use windows::Win32::Networking::WinHttp::*;
     struct Handle(*mut core::ffi::c_void);
     impl Drop for Handle {
@@ -680,18 +680,65 @@ pub fn http_get(url: &str, agent: &str) -> Result<Vec<u8>, String> {
         if status != 200 {
             return Err(format!("the server answered {status}"));
         }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 16 * 1024];
+        let mut got = 0u64;
+        let mut size = [0u16; 32];
+        let mut len = std::mem::size_of_val(&size) as u32;
+        let want = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_CONTENT_LENGTH, PCWSTR::null(), Some(size.as_mut_ptr() as *mut _), &mut len, std::ptr::null_mut())
+            .ok()
+            .and_then(|_| String::from_utf16_lossy(&size[..len as usize / 2]).trim_end_matches('\0').parse::<u64>().ok());
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut n = 0u32;
             WinHttpReadData(req.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n).map_err(e)?;
             if n == 0 {
-                return Ok(out);
+                break;
             }
-            out.extend_from_slice(&buf[..n as usize]);
-            if out.len() > 1 << 20 {
-                return Err("the answer is too long".into());
-            }
+            got += n as u64;
+            sink(&buf[..n as usize])?;
         }
+        // a connection that broke off looks like the end
+        if want.is_some_and(|w| w != got) {
+            return Err("the connection was lost".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn wait_for_exit(pid: u32, at_most: std::time::Duration) {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        // no such process: it has ended already
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, at_most.as_millis() as u32);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Key of the uninstaller, see installer/lumeo.iss.
+const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0C6E5B-6E0A-4E0B-9C57-1F6E5D0B7A41}_is1";
+
+pub fn set_installed_version(home: &Path, version: &str) {
+    let mut buf = [0u16; 1024];
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL), windows::core::w!("InstallLocation"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
+    };
+    if r != ERROR_SUCCESS {
+        return;
+    }
+    let at = String::from_utf16_lossy(&buf[..len as usize / 2]);
+    let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    if same(Path::new(at.trim_end_matches('\0')), home) {
+        let _ = reg_set(HKEY_CURRENT_USER, UNINSTALL, Some("DisplayVersion"), version);
+        let _ = reg_set(HKEY_CURRENT_USER, UNINSTALL, Some("DisplayName"), &format!("Lumeo {version}"));
+    }
+}
+
+/// Lets the installer see that the program is running (see installer/lumeo.iss).
+pub fn announce_running() {
+    unsafe {
+        // kept until the process ends
+        let _ = windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("LumeoRunning"));
     }
 }

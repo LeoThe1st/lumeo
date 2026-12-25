@@ -1,6 +1,7 @@
 //! A small immediate-mode UI toolkit: input snapshot, layered hit testing,
 //! widgets that draw straight into a [`DrawList`].
 
+pub mod touch;
 pub mod icons;
 pub mod theme;
 
@@ -55,6 +56,11 @@ pub struct Input {
     pub wheel: Vec2,
     /// True when the wheel delta came from a precise touchpad.
     pub wheel_precise: bool,
+    /// The pointer is a finger.
+    pub touch: bool,
+    pub scroll: Option<touch::Scroll>,
+    pub pinch: Option<touch::Pinch>,
+    pub swipe: Option<touch::Swipe>,
     pub keys: Vec<KeyPress>,
     pub text: String,
     pub mods: ModifiersState,
@@ -87,6 +93,9 @@ impl Input {
         self.released = [false; 5];
         self.double_click = false;
         self.wheel = Vec2::ZERO;
+        self.scroll = None;
+        self.pinch = None;
+        self.swipe = None;
         self.keys.clear();
         self.text.clear();
     }
@@ -106,6 +115,9 @@ pub struct UiState {
     pub focus: Option<Id>,
     pub focus_requested: Option<Id>,
     pub edit: TextEdit,
+    /// Where fingers scroll or swipe, in the last frame and in this one.
+    prev_touch_areas: Vec<(u8, Rect, touch::Under)>,
+    touch_areas: Vec<(u8, Rect, touch::Under)>,
     prev_blockers: Vec<(u8, Rect)>,
     blockers: Vec<(u8, Rect)>,
     pub press_pos: Vec2,
@@ -134,6 +146,8 @@ impl Default for UiState {
             focus: None,
             focus_requested: None,
             edit: TextEdit::default(),
+            prev_touch_areas: Vec::new(),
+            touch_areas: Vec::new(),
             prev_blockers: Vec::new(),
             blockers: Vec::new(),
             press_pos: Vec2::ZERO,
@@ -150,6 +164,22 @@ impl Default for UiState {
             last_frame: Instant::now(),
             focus_alive: false,
         }
+    }
+}
+
+impl UiState {
+    /// What a finger at `p` can do.
+    pub fn under_finger(&self, p: Vec2) -> touch::Under {
+        let blocked = |layer: u8| self.prev_blockers.iter().any(|(l, r)| *l > layer && r.contains(p));
+        let mut u = touch::Under::default();
+        for (layer, r, a) in &self.prev_touch_areas {
+            if r.contains(p) && !blocked(*layer) {
+                u.scroll_x |= a.scroll_x;
+                u.scroll_y |= a.scroll_y;
+                u.swipe |= a.swipe;
+            }
+        }
+        u
     }
 }
 
@@ -269,6 +299,7 @@ impl<'a> Ui<'a> {
             }
         }
         self.st.prev_blockers = std::mem::take(&mut self.st.blockers);
+        self.st.prev_touch_areas = std::mem::take(&mut self.st.touch_areas);
     }
 
     pub fn screen(&self) -> Rect {
@@ -291,6 +322,30 @@ impl<'a> Ui<'a> {
 
     pub fn is_blocked(&self, p: Vec2) -> bool {
         self.st.prev_blockers.iter().any(|(l, r)| *l > self.layer && r.contains(p))
+    }
+
+    /// A list that fingers scroll up and down. Returns how far it moved.
+    pub fn touch_scroll(&mut self, r: Rect) -> f32 {
+        self.st.touch_areas.push((self.layer, r, touch::Under { scroll_y: true, ..Default::default() }));
+        self.inp.scroll.filter(|s| r.contains(s.start) && !self.is_blocked(s.start)).map_or(0.0, |s| s.delta.y)
+    }
+
+    /// The same for a list that goes from left to right.
+    pub fn touch_scroll_x(&mut self, r: Rect) -> f32 {
+        self.st.touch_areas.push((self.layer, r, touch::Under { scroll_x: true, ..Default::default() }));
+        self.inp.scroll.filter(|s| r.contains(s.start) && !self.is_blocked(s.start)).map_or(0.0, |s| s.delta.x)
+    }
+
+    /// Something to leaf through. Returns how far the finger has pulled it,
+    /// and whether to go forward or back.
+    pub fn touch_swipe(&mut self, r: Rect) -> (f32, Option<bool>) {
+        self.st.touch_areas.push((self.layer, r, touch::Under { swipe: true, ..Default::default() }));
+        self.inp.swipe.filter(|s| r.contains(s.start) && !self.is_blocked(s.start)).map_or((0.0, None), |s| (s.dx, s.turn))
+    }
+
+    /// Two fingers moving over `r`.
+    pub fn touch_pinch(&self, r: Rect) -> Option<touch::Pinch> {
+        self.inp.pinch.filter(|p| r.contains(p.center) && !self.is_blocked(p.center))
     }
 
     pub fn mouse_over(&self, r: Rect) -> bool {
@@ -349,7 +404,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn tooltip(&mut self, resp: &Response, text: &str) {
-        if resp.hovered && !text.is_empty() {
+        if resp.hovered && !self.inp.touch && !text.is_empty() {
             self.st.tooltip = Some((text.to_string(), resp.rect));
         }
     }

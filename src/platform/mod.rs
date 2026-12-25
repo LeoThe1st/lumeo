@@ -119,19 +119,78 @@ pub fn open_url(url: &str) {
 }
 
 /// Fetch a small file from the web.
-pub fn http_get(url: &str, agent: &str) -> Result<Vec<u8>, String> {
+pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    http_fetch(url, &mut |data| {
+        out.extend_from_slice(data);
+        if out.len() > 1 << 20 { Err("the answer is too long".into()) } else { Ok(()) }
+    })?;
+    Ok(out)
+}
+
+/// Fetch something from the web piece by piece; an error from `sink` stops.
+pub fn http_fetch(url: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    let agent = concat!("lumeo/", env!("CARGO_PKG_VERSION"));
     #[cfg(windows)]
     {
-        windows::http_get(url, agent)
+        windows::http_fetch(url, agent, sink)
     }
     #[cfg(not(windows))]
     {
-        let o = std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "20", "--max-filesize", "1048576", "-A", agent, "--", url])
-            .output()
+        use std::io::Read;
+        let mut child = std::process::Command::new("curl")
+            .args(["-fsSL", "--connect-timeout", "10", "--speed-time", "15", "--speed-limit", "1", "-A", agent, "--", url])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| format!("curl: {e}"))?;
-        if o.status.success() { Ok(o.stdout) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+        let mut out = child.stdout.take().ok_or("curl")?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let r = loop {
+            match out.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    if let Err(e) = sink(&buf[..n]) {
+                        break Err(e);
+                    }
+                }
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        if r.is_err() {
+            let _ = child.kill();
+        }
+        drop(out);
+        let o = child.wait_with_output().map_err(|e| e.to_string())?;
+        r?;
+        if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
     }
+}
+
+/// Lets the installer see that the program is running.
+pub fn announce_running() {
+    #[cfg(windows)]
+    windows::announce_running();
+}
+
+/// Wait until another process has ended.
+pub fn wait_for_exit(pid: u32, at_most: std::time::Duration) {
+    #[cfg(windows)]
+    windows::wait_for_exit(pid, at_most);
+    #[cfg(not(windows))]
+    {
+        let end = std::time::Instant::now() + at_most;
+        while Path::new(&format!("/proc/{pid}")).exists() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// Tell the list of installed programs, if the installer put this one there.
+#[allow(unused_variables)]
+pub fn set_installed_version(home: &Path, version: &str) {
+    #[cfg(windows)]
+    windows::set_installed_version(home, version);
 }
 
 #[allow(unused_variables)]

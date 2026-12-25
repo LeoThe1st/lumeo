@@ -84,6 +84,12 @@ pub fn compare_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
                     cx.cmd(if ui.inp.wheel.y > 0.0 { Command::Prev } else { Command::Next });
                 }
             }
+            if let Some(p) = ui.touch_pinch(pane) {
+                if c.zoom > 1.001 {
+                    c.pan(p.pan, *size, pane);
+                }
+                c.zoom_at(c.zoom * p.factor, p.center, *size, pane);
+            }
             if resp.pressed && resp.double_clicked {
                 let to = if c.zoom > 1.001 { 1.0 } else { c.actual_size(*size, pane).max(1.0) };
                 c.zoom_at(to, m, *size, pane);

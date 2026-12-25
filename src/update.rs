@@ -1,10 +1,13 @@
-//! Looks for a newer release on GitHub. Nothing is installed: the button
-//! opens the archive's address in the browser.
+//! Looks for a newer release on GitHub and, when asked to, downloads and
+//! installs it (see `install`). Where that isn't possible the button opens
+//! the archive's address in the browser.
 
 use crate::app::App;
 use crate::config::now_secs;
 use crate::i18n::t;
 use crate::media::loader::Msg;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use winit::window::WindowId;
 
@@ -18,6 +21,9 @@ pub struct Release {
     pub version: String,
     pub page: String,
     pub archive: String,
+    pub size: u64,
+    /// GitHub's checksum of the archive.
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,6 +33,9 @@ pub enum Status {
     Checking,
     Latest,
     Found(Release),
+    Loading(Release, f32),
+    /// Unpacked; the files are replaced when the program ends.
+    Ready(Release),
     Failed,
 }
 
@@ -36,6 +45,11 @@ pub struct Updates {
     pub notice: bool,
     /// When to think about checking next.
     next: Instant,
+    cancel: Arc<AtomicBool>,
+    /// Installing failed: leave it to the browser.
+    by_hand: bool,
+    /// This is the first start after an update.
+    pub installed: bool,
     /// Tell the outcome even if there is nothing new.
     asked: bool,
 }
@@ -43,7 +57,19 @@ pub struct Updates {
 impl Default for Updates {
     fn default() -> Self {
         // not while the program is busy starting
-        Updates { status: Status::Unknown, notice: false, next: Instant::now() + Duration::from_secs(5), asked: false }
+        Updates { status: Status::Unknown, notice: false, next: Instant::now() + Duration::from_secs(5), cancel: Default::default(), by_hand: false, installed: false, asked: false }
+    }
+}
+
+impl Updates {
+    /// The version to put in place at the end.
+    pub fn ready(&self) -> Option<&str> {
+        if let Status::Ready(r) = &self.status { Some(&r.version) } else { None }
+    }
+
+    /// Can the program install this release by itself?
+    pub fn automatic(&self, r: &Release) -> bool {
+        !self.by_hand && r.sha256.is_some() && crate::install::supported()
     }
 }
 
@@ -55,7 +81,7 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 
 /// The release in GitHub's answer if it is newer than `current` and its
 /// archive is ready (it appears some minutes after the release).
-fn newer(json: &[u8], current: &str) -> Result<Option<Release>, String> {
+fn newer(json: &[u8], current: &str, homes: &[&str]) -> Result<Option<Release>, String> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().ok_or("no version in the answer")?;
     let latest = parse_version(tag).ok_or_else(|| format!("unknown version {tag:?}"))?;
@@ -63,22 +89,29 @@ fn newer(json: &[u8], current: &str) -> Result<Option<Release>, String> {
         return Ok(None);
     }
     // these go to the browser: only addresses of this project
-    let url = |v: &serde_json::Value| v.as_str().filter(|u| u.starts_with(REPO)).map(str::to_string);
+    let url = |v: &serde_json::Value| v.as_str().filter(|u| homes.iter().any(|h| u.starts_with(h))).map(str::to_string);
     let archive = v["assets"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|a| a["state"] == "uploaded" && a["name"].as_str().is_some_and(|n| n.ends_with("-windows-x64.zip")))
-        .find_map(|a| url(&a["browser_download_url"]));
-    let (Some(archive), Some(page)) = (archive, url(&v["html_url"])) else { return Ok(None) };
-    Ok(Some(Release { version: tag.trim_start_matches('v').to_string(), page, archive }))
+        .find_map(|a| Some((url(&a["browser_download_url"])?, a)));
+    let (Some((archive, asset)), Some(page)) = (archive, url(&v["html_url"])) else { return Ok(None) };
+    let sha256 = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).filter(|d| d.len() == 64).map(str::to_lowercase);
+    let size = asset["size"].as_u64().unwrap_or(0);
+    Ok(Some(Release { version: tag.trim_start_matches('v').to_string(), page, archive, size, sha256 }))
 }
 
 /// Ask GitHub. Takes a while, not for the UI thread.
 pub fn check() -> Result<Option<Release>, String> {
-    // for tests
-    let url = std::env::var("LUMEO_UPDATE_URL").unwrap_or_else(|_| LATEST.into());
-    newer(&crate::platform::http_get(&url, &format!("lumeo/{VERSION}"))?, VERSION)
+    // for tests: another server, which then also has the archive
+    match std::env::var("LUMEO_UPDATE_URL") {
+        Ok(url) => {
+            let home = url.rsplit_once('/').map_or(REPO, |(h, _)| h);
+            newer(&crate::platform::http_get(&url)?, VERSION, &[REPO, home])
+        }
+        Err(_) => newer(&crate::platform::http_get(LATEST)?, VERSION, &[REPO]),
+    }
 }
 
 /// `lumeo --check-update`
@@ -98,7 +131,9 @@ impl App {
     /// `asked`: by the user, who is waiting for an answer.
     pub fn check_updates(&mut self, asked: bool) {
         self.updates.asked |= asked;
-        if self.updates.status == Status::Checking {
+        if matches!(self.updates.status, Status::Checking | Status::Loading(..) | Status::Ready(_)) {
+            // the notice tells how far it is
+            self.updates.notice |= asked;
             return;
         }
         self.updates.status = Status::Checking;
@@ -155,13 +190,113 @@ impl App {
         for w in self.windows.values_mut() {
             w.request_redraw();
         }
+        self.test_update();
     }
 
-    pub fn download_update(&mut self, wid: WindowId) {
-        if let Status::Found(r) = &self.updates.status {
+    /// Install the new version, or let the browser download it.
+    pub fn get_update(&mut self, wid: WindowId) {
+        let Status::Found(r) = &self.updates.status else { return };
+        let r = r.clone();
+        if !self.updates.automatic(&r) {
             crate::platform::open_url(&r.archive);
             self.updates.notice = false;
             self.toast(wid, t("update.downloading"), false);
+            return;
+        }
+        self.updates.notice = true;
+        self.updates.cancel = Default::default();
+        self.updates.status = Status::Loading(r.clone(), 0.0);
+        let cancel = self.updates.cancel.clone();
+        let (tx, waker) = self.sh().loader.sender();
+        std::thread::spawn(move || {
+            let last = std::cell::Cell::new(0.0f32);
+            let result = crate::install::prepare(&r, &cancel, |p| {
+                if p - last.get() >= 0.01 {
+                    last.set(p);
+                    let _ = tx.send(Msg::UpdateProgress(p));
+                    waker();
+                }
+            });
+            let _ = tx.send(Msg::UpdateReady(result));
+            waker();
+        });
+    }
+
+    pub fn cancel_update(&mut self) {
+        self.updates.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn update_progress(&mut self, p: f32) {
+        if let Status::Loading(_, at) = &mut self.updates.status {
+            *at = p;
+            for w in self.windows.values_mut() {
+                w.request_redraw();
+            }
+        }
+    }
+
+    pub fn update_ready(&mut self, result: Result<(), String>) {
+        let Status::Loading(r, _) = std::mem::take(&mut self.updates.status) else { return };
+        match result {
+            Ok(()) => {
+                log::info!("version {} is ready to be installed", r.version);
+                self.updates.status = Status::Ready(r);
+                self.updates.notice = true;
+            }
+            Err(e) => {
+                self.updates.status = Status::Found(r);
+                if !self.updates.cancel.load(Ordering::Relaxed) {
+                    log::warn!("update: {e}");
+                    self.updates.by_hand = true;
+                    if let Some(id) = self.target_window() {
+                        self.toast(id, crate::i18n::tf("update.byHand", &[&e]), true);
+                    }
+                }
+            }
+        }
+        for w in self.windows.values_mut() {
+            w.request_redraw();
+        }
+        self.test_update();
+    }
+
+    /// End, replace the files and start again with the same tabs.
+    pub fn restart_updated(&mut self, wid: WindowId) {
+        if let Some(w) = self.windows.values_mut().find(|w| w.tabs.iter().any(|t| t.edit.dirty())) {
+            let yes = crate::window::Action::run(|app, _| app.restart_now());
+            w.overlay = crate::window::Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").into(), yes: Some(yes) });
+            w.window.focus_window();
+            w.request_redraw();
+            return;
+        }
+        let _ = wid;
+        self.restart_now();
+    }
+
+    fn restart_now(&mut self) {
+        let mut windows: Vec<_> = self.windows.iter().collect();
+        // the window in front comes last, on top
+        windows.sort_by_key(|(id, _)| self.last_active == Some(**id));
+        let list = windows.into_iter().map(|(_, w)| {
+            let files: Vec<_> = w.tabs.iter().enumerate().filter_map(|(i, t)| Some((i, t.path.clone()?))).collect();
+            let shown = files.iter().position(|(i, _)| *i == w.active).unwrap_or(0);
+            (files.into_iter().map(|(_, p)| p).collect(), shown)
+        });
+        crate::install::Session { windows: list.collect() }.save();
+        self.restart = true;
+        self.quit = true;
+    }
+
+    /// For tests (`LUMEO_TEST_UPDATE`): press the buttons.
+    fn test_update(&mut self) {
+        if std::env::var_os("LUMEO_TEST_UPDATE").is_none() {
+            return;
+        }
+        let Some(id) = self.target_window() else { return };
+        match self.updates.status {
+            Status::Found(_) if !self.updates.by_hand => self.get_update(id),
+            Status::Ready(_) => self.restart_updated(id),
+            _ => {}
         }
     }
 
@@ -185,7 +320,7 @@ mod tests {
             "html_url": format!("{host}releases/tag/{tag}"),
             "assets": [
                 { "name": "notes.txt", "state": "uploaded", "browser_download_url": format!("{host}x") },
-                { "name": asset, "state": "uploaded", "browser_download_url": format!("{host}releases/download/{tag}/{asset}") },
+                { "name": asset, "state": "uploaded", "size": 5, "digest": format!("sha256:{}", "Ab".repeat(32)), "browser_download_url": format!("{host}releases/download/{tag}/{asset}") },
             ],
         })
         .to_string()
@@ -195,17 +330,18 @@ mod tests {
     #[test]
     fn finds_newer_releases_only() {
         let zip = "lumeo-v0.10.0-windows-x64.zip";
-        let r = newer(&answer("v0.10.0", zip, REPO), "0.9.1").unwrap().unwrap();
+        let r = newer(&answer("v0.10.0", zip, REPO), "0.9.1", &[REPO]).unwrap().unwrap();
         assert_eq!(r.version, "0.10.0");
+        assert_eq!((r.size, r.sha256), (5, Some("ab".repeat(32))));
         assert_eq!(r.archive, format!("{REPO}releases/download/v0.10.0/{zip}"));
-        assert_eq!(newer(&answer("v0.10.0", zip, REPO), "0.10.0"), Ok(None));
-        assert_eq!(newer(&answer("v0.10.0", zip, REPO), "1.0.0"), Ok(None));
+        assert_eq!(newer(&answer("v0.10.0", zip, REPO), "0.10.0", &[REPO]), Ok(None));
+        assert_eq!(newer(&answer("v0.10.0", zip, REPO), "1.0.0", &[REPO]), Ok(None));
         // the archive isn't there yet
-        assert_eq!(newer(&answer("v0.10.0", "source.zip", REPO), "0.9.1"), Ok(None));
+        assert_eq!(newer(&answer("v0.10.0", "source.zip", REPO), "0.9.1", &[REPO]), Ok(None));
         // never send the user anywhere else
-        assert_eq!(newer(&answer("v0.10.0", zip, "https://example.com/"), "0.9.1"), Ok(None));
-        assert!(newer(b"<html>", "0.9.1").is_err());
-        assert!(newer(b"{\"message\":\"Not Found\"}", "0.9.1").is_err());
+        assert_eq!(newer(&answer("v0.10.0", zip, "https://example.com/"), "0.9.1", &[REPO]), Ok(None));
+        assert!(newer(b"<html>", "0.9.1", &[REPO]).is_err());
+        assert!(newer(b"{\"message\":\"Not Found\"}", "0.9.1", &[REPO]).is_err());
         assert!(parse_version(VERSION).is_some());
     }
 }

@@ -32,6 +32,8 @@ pub enum Msg {
     MonitorColor { window: winit::window::WindowId, profile: Option<Arc<crate::color::Profile>> },
     /// What the update check found.
     Update(Result<Option<crate::update::Release>, String>),
+    UpdateProgress(f32),
+    UpdateReady(Result<(), String>),
     OpenPaths { paths: Vec<PathBuf>, new_window: bool },
 }
 
