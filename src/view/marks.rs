@@ -155,6 +155,9 @@ pub fn open_filter_menu(w: &mut Win, pos: Option<Vec2>) {
         items.push(MenuItem::Separator);
         items.push(MenuItem::act(t("filter.clear"), Some(Icon::Close), Action::run(|app, wid| app.set_filter(wid, Filter::default()))));
     }
+    items.push(MenuItem::Separator);
+    let c = Command::DeleteRejected;
+    items.push(MenuItem::cmd(crate::i18n::command_name(c), "", Some(Icon::Trash), c));
     let c = w.content_rect.center();
     w.menu = Some(Menu { pos: pos.unwrap_or(vec2(c.x - 100.0, c.y - 200.0)), items, opened: Instant::now() });
 }

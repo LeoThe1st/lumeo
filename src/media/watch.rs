@@ -25,6 +25,17 @@ pub struct Changes {
     pub renames: Vec<(PathBuf, PathBuf)>,
 }
 
+impl Changes {
+    /// These waited for a while: look at the files again.
+    pub fn refreshed(mut self) -> Changes {
+        for (p, st) in &mut self.files {
+            *st = std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+        }
+        self.renames.retain(|(from, to)| !from.exists() && to.exists());
+        self
+    }
+}
+
 enum In {
     Watch(Vec<PathBuf>),
     Event(notify::Result<notify::Event>),

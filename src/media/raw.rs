@@ -72,6 +72,28 @@ fn open(path: &Path) -> Result<(RawSource, Box<dyn rawler::decoders::Decoder>), 
     Ok((src, dec))
 }
 
+/// Camera data for files saved from this one.
+fn exif_block(md: &RawMetadata) -> Result<Vec<u8>, String> {
+    use rawler::formats::tiff::writer::{DirectoryWriter, TiffWriter};
+    use rawler::tags::{ExifTag, TiffCommonTag};
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut write = || -> rawler::formats::tiff::Result<()> {
+        let mut tiff = TiffWriter::new(&mut out)?;
+        let (mut root, mut exif) = (DirectoryWriter::new(), DirectoryWriter::new());
+        exif.add_tag_undefined(ExifTag::ExifVersion, b"0230".to_vec());
+        md.write_exif_tags(&mut tiff, &mut root, &mut exif)?;
+        root.add_tag(TiffCommonTag::Make, md.make.as_str());
+        root.add_tag(TiffCommonTag::Model, md.model.as_str());
+        // the pixels are turned already
+        root.add_tag(TiffCommonTag::Orientation, 1u16);
+        let at = exif.build(&mut tiff)?;
+        root.add_tag(TiffCommonTag::ExifIFDPointer, at);
+        tiff.build(root)
+    };
+    write().map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 /// Largest embedded JPEG preview, oriented.
 pub fn decode_preview(path: &Path) -> Result<Decoded, String> {
     let (src, dec) = open(path)?;
@@ -106,6 +128,7 @@ pub fn decode_full(path: &Path) -> Result<Decoded, String> {
     let ext = super::ext_of(path);
     let mut info = info_from(md.as_ref(), &ext);
     info.bit_depth = format!("{} bit RAW", raw.bps);
+    info.exif = md.as_ref().and_then(|m| exif_block(m).inspect_err(|e| log::warn!("exif of {}: {e}", path.display())).ok());
     Ok(Decoded::from_dynamic(img, info, false))
 }
 

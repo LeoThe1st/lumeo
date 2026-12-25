@@ -189,7 +189,7 @@ impl App {
                     tab.nav.refresh(pairs, &self.marks, tab.path.as_deref());
                 }
             }
-            if let Overlay::Gallery(g) = &mut w.overlay {
+            if let Some(g) = w.gallery_mut() {
                 if !(filtered && g.nav.filter.is_none()) {
                     g.nav.refresh(pairs && g.folder.is_some(), &self.marks, g.selected.as_deref());
                 }
@@ -251,10 +251,7 @@ impl App {
 
     /// The other file of the pair this one belongs to.
     pub fn pair_of(&self, p: &Path) -> Option<PathBuf> {
-        let galleries = self.windows.values().filter_map(|w| match &w.overlay {
-            Overlay::Gallery(g) => Some(&g.nav),
-            _ => None,
-        });
+        let galleries = self.windows.values().filter_map(|w| w.gallery()).map(|g| &g.nav);
         let mut lists = self.windows.values().flat_map(|w| w.tabs.iter().map(|t| &t.nav)).chain(galleries);
         lists.find_map(|n| n.entries.iter().find(|e| e.path == p)?.pair.clone())
     }
@@ -267,7 +264,7 @@ impl App {
                     for t in &mut w.tabs {
                         t.nav.replace(&p, &e);
                     }
-                    if let Overlay::Gallery(g) = &mut w.overlay {
+                    if let Some(g) = w.gallery_mut() {
                         g.nav.replace(&p, &e);
                     }
                 }

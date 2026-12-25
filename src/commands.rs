@@ -32,6 +32,10 @@ commands! {
     SaveAs = "file.saveAs", Always, ["Ctrl+Shift+S"];
     SaveFrame = "media.saveFrame", Av, ["Ctrl+Alt+S"];
     Delete = "file.delete", Always, ["Delete"];
+    DeleteRejected = "file.deleteRejected", Always, ["Ctrl+Delete"];
+    CopyTo = "file.copyTo", Always, ["Shift+C"];
+    MoveTo = "file.moveTo", Always, ["Shift+M"];
+    Rename = "file.rename", Always, ["F2"];
     Reveal = "file.reveal", Always, ["Shift+Alt+R"];
     Properties = "file.properties", Always, ["Alt+Enter"];
     CopyImage = "edit.copy", Always, ["Ctrl+C"];
@@ -125,7 +129,7 @@ commands! {
     ToggleLoop = "media.loop", Av, ["Ctrl+L"];
     CycleAudio = "media.cycleAudio", Av, ["Shift+A"];
     CycleSubtitle = "media.cycleSubtitle", Av, ["S"];
-    Export = "media.export", Av, ["Ctrl+Shift+E"];
+    Export = "media.export", Always, ["Ctrl+Shift+E"];
     Settings = "app.settings", Always, ["Ctrl+K Ctrl+,"];
     Keybindings = "app.keybindings", Always, ["Ctrl+K Ctrl+S"];
     About = "app.about", Always, [];
@@ -141,6 +145,26 @@ commands! {
     RegisterAssoc = "app.registerAssoc", Always, [];
     OpenLog = "app.openLog", Always, [];
     Escape = "app.escape", Always, ["Escape"];
+}
+
+impl Command {
+    /// Makes sense above a dialog.
+    pub fn above_dialogs(self) -> bool {
+        use Command::*;
+        matches!(
+            self,
+            Escape | Palette | QuickOpen | SearchFolders | SearchCurrent | SearchSubfolders | Gallery | Fullscreen | Settings | Keybindings | Quit | NewWindow
+        )
+    }
+
+    /// Works on what is selected in the gallery.
+    pub fn on_selection(self) -> bool {
+        use Command::*;
+        matches!(
+            self,
+            Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | RateNone | Pick | Reject | Unflag | Filter | Compare | SelectAll | Delete | DeleteRejected | CopyTo | MoveTo | Rename | Export
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

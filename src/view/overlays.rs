@@ -11,15 +11,21 @@ use crate::geom::{Color, Rect, vec2};
 use crate::i18n::{t, tf};
 use crate::media::folder::SortKey;
 use crate::media::thumbs::ThumbState;
-use crate::ui::{Align, Btn, Icon, LAYER_MODAL, Ui, id};
+use crate::ui::{Align, Btn, Icon, LAYER_MODAL, LAYER_POPUP, Ui, id};
 use crate::window::{Action, Overlay, Win};
 use std::path::PathBuf;
 
 pub fn overlays(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect) {
+    w.back_to_gallery();
+    // the gallery stays in view under its dialogs
+    if let Some(mut g) = w.behind.take() {
+        gallery(ui, cx, w, area, &mut g, true);
+        w.behind = Some(g);
+    }
     let mut ov = std::mem::replace(&mut w.overlay, Overlay::None);
     let keep = match &mut ov {
         Overlay::None => true,
-        Overlay::Gallery(g) => gallery(ui, cx, w, area, g),
+        Overlay::Gallery(g) => gallery(ui, cx, w, area, g, false),
         Overlay::Palette(p) => super::palette::palette(ui, cx, w, area, p),
         Overlay::Settings { scroll } => settings(ui, cx, area, scroll),
         Overlay::Shortcuts(s) => shortcuts(ui, cx, area, s),
@@ -27,14 +33,21 @@ pub fn overlays(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect) {
         Overlay::Export(e) => export(ui, cx, w, area, e),
         Overlay::Confirm(c) => confirm(ui, cx, area, c),
         Overlay::Resize => resize(ui, cx, w, area),
+        Overlay::Rename(s) => super::files::rename(ui, cx, area, s),
+        Overlay::Jpeg(s) => super::files::jpeg(ui, cx, area, s),
     };
     // an action may have replaced the overlay during this frame
     if keep && w.overlay.is_none() {
         w.overlay = ov;
     }
+    // actions of a dialog work on the gallery it was opened from
+    if w.overlay.is_none() && w.behind.is_some() {
+        w.back_to_gallery();
+        ui.st.wants_redraw = true;
+    }
 }
 
-fn header(ui: &mut Ui, r: Rect, title: &str) -> (Rect, bool) {
+pub fn header(ui: &mut Ui, r: Rect, title: &str) -> (Rect, bool) {
     let th = ui.th.clone();
     let (h, body) = r.split_top(ui.sp(52.0));
     ui.text_in(h.shrink2(ui.sp(20.0), 0.0), title, ui.font(16.0).bold(), th.text, Align::Start);
@@ -53,9 +66,9 @@ fn section(ui: &mut Ui, x: f32, y: &mut f32, w: f32, title: &str) {
 
 // ------------------------------------------------------------------ gallery
 
-fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::window::GalleryState) -> bool {
+fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::window::GalleryState, under: bool) -> bool {
     let th = ui.th.clone();
-    ui.layer = LAYER_MODAL;
+    ui.layer = if under { LAYER_POPUP } else { LAYER_MODAL };
     ui.block(area);
     ui.dl.rect(area, th.canvas, 0.0);
     // sidebar
@@ -143,7 +156,25 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
         cx.run(move |app, wid| super::marks::open_filter_menu(app.windows.get_mut(&wid).unwrap(), Some(pos)));
     }
     right = fbtn.x0 - ui.sp(8.0);
-    if g.picked.len() >= 2 {
+    // what can be done with the selection
+    if g.picked.is_empty() {
+        let br = Rect::from_xywh(right - bs, cy - bs / 2.0, bs, bs);
+        if ui.icon_button(br, id("gal.more"), Icon::More, t("files.actions")).clicked {
+            let pos = vec2(br.x0, br.y1 + ui.sp(4.0));
+            cx.run(move |app, wid| super::files::open_selection_menu(app, wid, pos));
+        }
+        right = br.x0 - ui.sp(8.0);
+    } else {
+        let label = tf("files.selected", &[&g.picked.len().to_string()]);
+        let bw = ui.layout(&label, ui.font(13.0)).w + ui.sp(28.0);
+        let br = Rect::from_xywh(right - bw, cy - bs / 2.0, bw, bs);
+        if ui.button(br, id("gal.more"), &label, false).clicked {
+            let pos = vec2(br.x0, br.y1 + ui.sp(4.0));
+            cx.run(move |app, wid| super::files::open_selection_menu(app, wid, pos));
+        }
+        right = br.x0 - ui.sp(8.0);
+    }
+    if (2..=crate::photo::COMPARE_MAX).contains(&g.picked.len()) {
         let label = tf("compare.button", &[&g.picked.len().to_string()]);
         let bw = ui.layout(&label, ui.font(13.0)).w + ui.sp(28.0);
         let br = Rect::from_xywh(right - bw, cy - bs / 2.0, bw, bs);
@@ -194,7 +225,7 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
     }
     // the search field reports Up/Down/Enter only while it has focus
     let field_focused = ui.st.focus == Some(id("gal.query"));
-    for k in &ui.inp.keys {
+    for k in ui.inp.keys.iter().filter(|_| !under) {
         use winit::keyboard::NamedKey as K;
         match k.named {
             Some(K::ArrowRight) if g.query.is_empty() || !field_focused => step = 1,
@@ -266,8 +297,15 @@ fn gallery(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, g: &mut crate::win
                     g.selected = Some(p);
                 }
             } else if resp.pressed || resp.right_clicked {
-                g.selected = Some(path_at(i).clone());
-                g.picked.clear();
+                // a right click on one of the picked photos is about them all
+                if !(resp.right_clicked && picked) {
+                    g.selected = Some(path_at(i).clone());
+                    g.picked.clear();
+                }
+                if resp.right_clicked && i >= subs.len() {
+                    let pos = ui.inp.mouse;
+                    cx.run(move |app, wid| super::files::open_selection_menu(app, wid, pos));
+                }
             }
             let img_r = Rect::new(cr.x0, cr.y0, cr.x1, cr.y1 - ui.sp(26.0));
             let name_r = Rect::new(cr.x0 + ui.sp(2.0), img_r.y1, cr.x1 - ui.sp(2.0), cr.y1);

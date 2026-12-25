@@ -520,13 +520,19 @@ pub fn palette(ui: &mut Ui, cx: &mut Cx, w: &mut Win, area: Rect, p: &mut Palett
         let it = &p.items[i];
         if let Some(c) = it.command {
             cx.run(move |app, wid| {
-                app.windows.get_mut(&wid).unwrap().overlay = Overlay::None;
+                let w = app.windows.get_mut(&wid).unwrap();
+                w.overlay = Overlay::None;
+                if !(c.on_selection() || c.above_dialogs()) {
+                    w.behind = None; // it is about the open photo
+                }
                 app.exec(wid, c);
             });
         } else if let Some(path) = it.path.clone() {
             let target = if ctrl { OpenTarget::NewTab } else { OpenTarget::Replace };
             cx.run(move |app, wid| {
-                app.windows.get_mut(&wid).unwrap().overlay = Overlay::None;
+                let w = app.windows.get_mut(&wid).unwrap();
+                w.overlay = Overlay::None;
+                w.behind = None;
                 app.open_paths(wid, vec![path], target);
             });
         }

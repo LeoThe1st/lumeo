@@ -551,7 +551,17 @@ pub fn save_image(mut job: SaveJob) -> Result<(), String> {
     let rgba = || RgbaImage::from_raw(w, h, frames[0].clone()).ok_or_else(|| "bad buffer".to_string());
     match ext.as_str() {
         "jpg" | "jpeg" => {
-            let rgb = image::DynamicImage::ImageRgba8(rgba()?).into_rgb8();
+            let mut img = rgba()?;
+            if job.info.has_alpha {
+                // JPEG has no transparency: put the picture on white
+                for p in img.pixels_mut().filter(|p| p.0[3] < 255) {
+                    let a = p.0[3] as u32;
+                    for c in &mut p.0[..3] {
+                        *c = ((*c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+                    }
+                }
+            }
+            let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, job.quality.clamp(1, 100));
             rgb.write_with_encoder(enc).map_err(|e| e.to_string())?;
         }

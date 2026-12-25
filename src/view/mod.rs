@@ -3,6 +3,7 @@
 pub mod chrome;
 pub mod compare;
 pub mod content;
+pub mod files;
 pub mod marks;
 pub mod overlays;
 pub mod palette;
@@ -39,6 +40,7 @@ pub struct Cx<'a> {
     pub pages: &'a mut HashMap<PathBuf, (Arc<GpuImage>, Instant)>,
     pub marks: &'a crate::media::marks::Marks,
     pub updates: &'a crate::update::Updates,
+    pub jobs: &'a [crate::batch::Job],
     pub actions: Vec<Action>,
     pub wid: WindowId,
     pub window_count: usize,
@@ -64,7 +66,7 @@ impl Cx<'_> {
 
 pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Color) {
     let window_count = app.windows.len();
-    let App { sh, windows, config, keymap, pages, marks, updates, .. } = app;
+    let App { sh, windows, config, keymap, pages, marks, updates, jobs, .. } = app;
     let sh = sh.as_mut().unwrap();
     let crate::app::Shared { renderer, text, loader, thumbs, theme } = sh;
     let w = windows.get_mut(&wid).unwrap();
@@ -84,6 +86,7 @@ pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Colo
         pages,
         marks,
         updates,
+        jobs,
         actions: Vec::new(),
         wid,
         window_count,
@@ -190,6 +193,7 @@ fn frame(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
     // ---- overlays & menus
     overlays::overlays(ui, cx, w, content_area);
     chrome::toasts(ui, w, Rect::new(content.x0, content.y0, content.x1, bars.y0.min(content.y1)));
+    files::job_notice(ui, cx, Rect::new(content.x0, content.y0, content.x1, bars.y0.min(content.y1)));
     chrome::menu(ui, cx, w);
 
     // ---- keyboard
@@ -241,38 +245,7 @@ fn keyboard(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
         let gallery = matches!(w.overlay, Overlay::Gallery(_));
         let Some(c) = cx.keymap.resolve(k, image || gallery, av && !gallery) else { continue };
         if modal && !text_focus {
-            // only commands that make sense above a dialog
-            let allowed = matches!(
-                c,
-                Command::Escape
-                    | Command::Palette
-                    | Command::QuickOpen
-                    | Command::SearchFolders
-                    | Command::SearchCurrent
-                    | Command::SearchSubfolders
-                    | Command::Gallery
-                    | Command::Fullscreen
-                    | Command::Settings
-                    | Command::Keybindings
-                    | Command::Quit
-                    | Command::NewWindow
-            );
-            // these work on what is selected in the gallery
-            let on_selection = matches!(
-                c,
-                Command::Rate1
-                    | Command::Rate2
-                    | Command::Rate3
-                    | Command::Rate4
-                    | Command::Rate5
-                    | Command::RateNone
-                    | Command::Pick
-                    | Command::Reject
-                    | Command::Unflag
-                    | Command::Filter
-                    | Command::Compare
-            );
-            if !(allowed || gallery && on_selection) {
+            if !(c.above_dialogs() || gallery && c.on_selection()) {
                 continue;
             }
         }

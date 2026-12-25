@@ -30,6 +30,9 @@ pub enum Msg {
     /// A folder that changed, listed again for every tab that shows it.
     Relisted { listing: Listing },
     MonitorColor { window: winit::window::WindowId, profile: Option<Arc<crate::color::Profile>> },
+    /// Work on many files, see [`crate::batch`].
+    JobProgress { id: u64, done: usize },
+    JobDone { id: u64, report: crate::files::Report },
     /// What the update check found.
     Update(Result<Option<crate::update::Release>, String>),
     UpdateProgress(f32),

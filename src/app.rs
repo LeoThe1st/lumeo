@@ -105,6 +105,12 @@ pub struct App {
     pub config_dirty: bool,
     pub config_saved_at: Instant,
     pub export_id: u64,
+    /// Work on files in the background.
+    pub jobs: Vec<crate::batch::Job>,
+    /// Changes on disk seen while a job was moving files.
+    pub deferred: Vec<Changes>,
+    /// The user has agreed to stop the jobs and quit.
+    pub leaving: bool,
     pub search_serial: u64,
     pub new_windows: Vec<(Option<Tab>, Vec<PathBuf>)>,
     pub quit: bool,
@@ -157,6 +163,9 @@ impl App {
             config_dirty: false,
             config_saved_at: Instant::now(),
             export_id: 0,
+            jobs: Vec::new(),
+            deferred: Vec::new(),
+            leaving: false,
             search_serial: 0,
             new_windows: Vec::new(),
             quit: false,
@@ -565,7 +574,7 @@ impl App {
             }
             then(app, wid);
         });
-        w.overlay = Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").to_string(), yes: Some(yes) });
+        w.open_dialog(Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").to_string(), yes: Some(yes) }));
         w.request_redraw();
         true
     }
@@ -823,7 +832,7 @@ impl App {
                 self.load_marks(items.clone());
                 let pairs = self.config.pair_raw;
                 for w in self.windows.values_mut() {
-                    if let Overlay::Gallery(g) = &mut w.overlay {
+                    if let Some(g) = w.gallery_mut() {
                         if g.key == key {
                             g.nav.all = items.clone();
                             g.nav.refresh(pairs, &self.marks, g.selected.as_deref());
@@ -855,7 +864,10 @@ impl App {
                     w.request_redraw();
                 }
             }
+            Msg::FolderChanged(c) if self.jobs_move_files() => self.deferred.push(c),
             Msg::FolderChanged(c) => self.folder_changed(c),
+            Msg::JobProgress { id, done } => self.job_progress(id, done),
+            Msg::JobDone { id, report } => self.job_done(id, report),
             Msg::Relisted { listing } => self.relisted(listing),
             Msg::MonitorColor { window, profile } => {
                 if let Some(w) = self.windows.get_mut(&window) {
@@ -879,10 +891,7 @@ impl App {
         let Some(sh) = self.sh.as_ref() else { return };
         let mut dirs: Vec<&std::path::Path> = Vec::new();
         for w in self.windows.values() {
-            let gallery = match &w.overlay {
-                Overlay::Gallery(g) => g.folder.as_deref(),
-                _ => None,
-            };
+            let gallery = w.gallery().and_then(|g| g.folder.as_deref());
             let tabs = w.tabs.iter().filter_map(|t| t.nav.dir.as_deref().or_else(|| t.path.as_ref()?.parent()));
             for d in tabs.chain(gallery) {
                 if !dirs.contains(&d) {
@@ -901,7 +910,7 @@ impl App {
     }
 
     /// Another program changed files in a watched folder.
-    fn folder_changed(&mut self, c: Changes) {
+    pub fn folder_changed(&mut self, c: Changes) {
         let wids: Vec<WindowId> = self.windows.keys().copied().collect();
         // follow renamed files
         for (from, to) in &c.renames {
@@ -992,7 +1001,7 @@ impl App {
     }
 
     /// List folders again in the background, for tabs and open galleries.
-    fn relist(&mut self, which: impl Fn(&std::path::Path) -> bool) {
+    pub fn relist(&mut self, which: impl Fn(&std::path::Path) -> bool) {
         let sort = self.config.sort;
         let Some(sh) = self.sh.as_ref() else { return };
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -1002,7 +1011,7 @@ impl App {
                     dirs.push(d.clone());
                 }
             }
-            if let Overlay::Gallery(g) = &w.overlay {
+            if let Some(g) = w.gallery() {
                 if let Some(d) = g.folder.clone().filter(|d| which(d)) {
                     let key = g.key.clone();
                     sh.loader.spawn_io(move || {
@@ -1570,7 +1579,7 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(event) = self.mouse_as_finger(wid, event) else { return };
         match event {
             WindowEvent::CloseRequested => {
-                self.close_window(el, wid);
+                self.quit_window(wid);
                 return;
             }
             WindowEvent::RedrawRequested => {
@@ -1819,6 +1828,14 @@ impl ApplicationHandler<UserEvent> for App {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
             None => el.set_control_flow(ControlFlow::Wait),
         }
+        let last = self.quit || self.windows.values().all(|w| w.closing);
+        if last && !self.jobs.is_empty() && !self.leaving {
+            self.quit = false;
+            for w in self.windows.values_mut() {
+                w.closing = false;
+            }
+            self.ask_stop_jobs();
+        }
         let closing: Vec<WindowId> = self.windows.iter().filter(|(_, w)| w.closing).map(|(id, _)| *id).collect();
         for id in closing {
             self.close_window(el, id);
@@ -1832,6 +1849,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.finish_jobs();
         self.config.save();
         for m in self.windows.values().flat_map(|w| &w.tabs).filter_map(|t| t.media()) {
             m.player.remember();

@@ -108,6 +108,25 @@ impl Marks {
         self.map.insert(path.to_path_buf(), m);
     }
 
+    /// Files have new names, or copies.
+    pub fn follow(&mut self, gone: &[(PathBuf, Option<PathBuf>)], copies: &[(PathBuf, PathBuf)]) {
+        self.serial += 1;
+        let moved = gone.iter().filter_map(|(a, b)| Some((a, b.as_ref()?))).chain(copies.iter().map(|(a, b)| (a, b)));
+        let new: Vec<(PathBuf, Mark)> = moved.map(|(a, b)| (b.clone(), self.get(a))).collect();
+        for (p, _) in gone {
+            self.map.remove(p);
+            self.edited.remove(p);
+        }
+        let mut cache = CACHE.lock().unwrap();
+        for p in gone.iter().map(|g| &g.0).chain(new.iter().map(|n| &n.0)) {
+            cache.remove(p);
+        }
+        for (p, m) in new {
+            self.edited.insert(p.clone(), self.serial);
+            self.map.insert(p, m);
+        }
+    }
+
     /// Take over marks read from disk. Returns whether anything changed.
     pub fn merge(&mut self, read: Vec<(PathBuf, Mark)>, serial: u64) -> bool {
         let mut changed = false;

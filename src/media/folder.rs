@@ -340,6 +340,18 @@ impl Navigator {
         }
     }
 
+    /// Files got new names, all at once: some may have taken an old name of
+    /// another.
+    pub fn follow(&mut self, map: &std::collections::HashMap<PathBuf, Entry>) {
+        for e in self.all.iter_mut().chain(&mut self.entries) {
+            let pair = e.pair.take().map(|p| map.get(&p).map_or(p, |n| n.path.clone()));
+            if let Some(n) = map.get(&e.path) {
+                *e = n.clone();
+            }
+            e.pair = pair;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

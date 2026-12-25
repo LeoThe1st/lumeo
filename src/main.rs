@@ -3,11 +3,13 @@
 #![allow(dead_code)]
 
 mod app;
+mod batch;
 mod color;
 mod commands;
 mod config;
 mod edit;
 mod exec;
+mod files;
 mod geom;
 mod gfx;
 mod i18n;

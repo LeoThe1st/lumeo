@@ -138,6 +138,9 @@ pub enum Overlay {
     Export(ExportState),
     Confirm(ConfirmState),
     Resize,
+    Rename(crate::view::files::RenameState),
+    /// Export of photos.
+    Jpeg(crate::view::files::JpegState),
 }
 
 impl Overlay {
@@ -168,6 +171,8 @@ pub struct Win {
     pub ui: UiState,
     pub input: Input,
     pub overlay: Overlay,
+    /// The gallery a dialog was opened from: it comes back afterwards.
+    pub behind: Option<Box<GalleryState>>,
     pub menu: Option<Menu>,
     pub toasts: Vec<Toast>,
     pub fullscreen: bool,
@@ -220,6 +225,7 @@ impl Win {
             ui: UiState::default(),
             input: Input { focused: true, ..Default::default() },
             overlay: Overlay::None,
+            behind: None,
             menu: None,
             toasts: Vec::new(),
             fullscreen: false,
@@ -257,6 +263,36 @@ impl Win {
     }
 
     /// A compared photo is gone.
+    pub fn gallery_mut(&mut self) -> Option<&mut GalleryState> {
+        match &mut self.overlay {
+            Overlay::Gallery(g) => Some(g),
+            _ => self.behind.as_deref_mut(),
+        }
+    }
+
+    pub fn gallery(&self) -> Option<&GalleryState> {
+        match &self.overlay {
+            Overlay::Gallery(g) => Some(g),
+            _ => self.behind.as_deref(),
+        }
+    }
+
+    /// Show a dialog, over the gallery if that is open.
+    pub fn open_dialog(&mut self, o: Overlay) {
+        if let Overlay::Gallery(g) = std::mem::replace(&mut self.overlay, o) {
+            self.behind = Some(Box::new(g));
+        }
+    }
+
+    /// When the dialog is closed.
+    pub fn back_to_gallery(&mut self) {
+        if self.overlay.is_none() {
+            if let Some(g) = self.behind.take() {
+                self.overlay = Overlay::Gallery(*g);
+            }
+        }
+    }
+
     pub fn drop_compared(&mut self, p: &std::path::Path) {
         if let Some(c) = &mut self.compare {
             c.shots.retain(|s| s.path != p);

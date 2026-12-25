@@ -82,6 +82,14 @@ pub fn remember(path: &Path, position: f64, duration: f64) {
     }
 }
 
+pub fn renamed(from: &Path, to: &Path) {
+    let mut spots = SPOTS.lock().unwrap();
+    if let Some(s) = spots.list().iter_mut().find(|s| s.path == from) {
+        s.path = to.to_path_buf();
+        spots.dirty = true;
+    }
+}
+
 /// Save now and then during playback, so a crash or a power cut loses little.
 pub fn save_sometimes() {
     let due = SPOTS.lock().unwrap().saved.is_none_or(|t| t.elapsed().as_secs() >= 20);

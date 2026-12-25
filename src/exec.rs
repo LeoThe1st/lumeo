@@ -30,7 +30,7 @@ pub fn media_filter_exts() -> Vec<&'static str> {
 
 pub fn open_palette(app: &mut App, wid: WindowId, mode: PaletteMode) {
     let Some(w) = app.windows.get_mut(&wid) else { return };
-    w.overlay = Overlay::Palette(PaletteState {
+    w.open_dialog(Overlay::Palette(PaletteState {
         mode,
         query: String::new(),
         selected: 0,
@@ -40,7 +40,7 @@ pub fn open_palette(app: &mut App, wid: WindowId, mode: PaletteMode) {
         pool: Vec::new(),
         pool_serial: 0,
         pool_ready: false,
-    });
+    }));
     w.ui.focus_requested = Some(crate::ui::id("palette.query"));
     crate::view::palette::start_pool(app, wid);
 }
@@ -90,6 +90,7 @@ pub fn open_gallery(app: &mut App, wid: WindowId, folder: Option<PathBuf>) {
         }
     }
     let w = app.windows.get_mut(&wid).unwrap();
+    w.behind = None;
     w.overlay = Overlay::Gallery(g);
     w.request_redraw();
 }
@@ -165,76 +166,6 @@ pub fn close_tab(app: &mut App, wid: WindowId, idx: usize) {
     }
     let a = app.windows[&wid].active;
     app.switch_tab(wid, a);
-}
-
-/// Move the open photo to the trash: both files of a pair, and the rating
-/// kept next to it.
-fn delete_current(app: &mut App, wid: WindowId) {
-    let Some(w) = app.windows.get_mut(&wid) else { return };
-    let Some(path) = w.tab().path.clone() else { return };
-    let name = crate::media::folder::file_name(&path);
-    // when comparing, go on with one of the others
-    let partner = w.compare.as_ref().and_then(|c| c.shots.iter().map(|s| &s.path).find(|p| **p != path)).cloned();
-    let nav = &w.tab().nav;
-    let pair = nav.current().and_then(|e| e.pair.clone());
-    let text = match &pair {
-        Some(p) => tf("confirm.deletePair", &[&name, &crate::media::folder::file_name(p)]),
-        None => tf("confirm.delete", &[&name]),
-    };
-    let files: Vec<PathBuf> = std::iter::once(path).chain(pair).collect();
-    let side = files.iter().map(|p| crate::media::marks::sidecar(p)).filter(|s| {
-        // another file with the same name may be using it
-        let shared = nav.all.iter().any(|e| !files.contains(&e.path) && crate::media::marks::sidecar(&e.path) == **s);
-        !shared && s.is_file()
-    });
-    let sidecars: Vec<PathBuf> = side.collect();
-    let yes = crate::window::Action::run(move |app, wid| {
-        let Some(w) = app.windows.get_mut(&wid) else { return };
-        let idx = w.active;
-        // release the file (players keep it open)
-        w.tabs[idx].content = Content::Empty;
-        let mut pos = None;
-        let mut failed = None;
-        for f in &files {
-            if let Err(e) = crate::platform::move_to_trash(f) {
-                failed = Some((f.clone(), e));
-                break;
-            }
-            app.sh().loader.cache.remove(f);
-            app.sh().thumbs.invalidate(f);
-            let w = app.windows.get_mut(&wid).unwrap();
-            pos = pos.max(w.tabs[idx].nav.remove(f));
-            w.drop_compared(f);
-        }
-        let w = app.windows.get_mut(&wid).unwrap();
-        if let Some((f, e)) = failed {
-            w.toast(tf("toast.deleteFailed", &[&e]), true);
-            app.load_into_tab(wid, idx, f, false);
-            return;
-        }
-        for s in &sidecars {
-            if let Err(e) = crate::platform::move_to_trash(s) {
-                log::warn!("delete {}: {e}", s.display());
-            }
-        }
-        w.toast(tf("toast.deleted", &[&name]), false);
-        let tab = &w.tabs[idx];
-        // the one that took its place, or the last one
-        let near = tab.nav.entries.get(pos.unwrap_or(0)).or(tab.nav.entries.last()).map(|e| e.path.clone());
-        match partner.or(near) {
-            Some(n) => app.load_into_tab(wid, idx, n, false),
-            None => {
-                let tab = &mut w.tabs[idx];
-                tab.path = None;
-                tab.kind = None;
-                tab.nav.index = None;
-                tab.content = Content::Empty;
-                app.update_title(wid);
-            }
-        }
-    });
-    w.overlay = Overlay::Confirm(ConfirmState { text, yes: Some(yes) });
-    w.request_redraw();
 }
 
 fn copy_image(app: &mut App, wid: WindowId) {
@@ -364,6 +295,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         return;
     }
     let vp = app.content_viewport(wid);
+    app.windows.get_mut(&wid).unwrap().back_to_gallery();
     use Command::*;
     match c {
         OpenFile => {
@@ -399,7 +331,11 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
                 Err(e) => w.toast(e, true),
             }
         }
-        Delete => delete_current(app, wid),
+        Delete => app.delete_selected(wid),
+        DeleteRejected => app.delete_rejected(wid),
+        CopyTo => app.transfer_selected(wid, false),
+        MoveTo => app.transfer_selected(wid, true),
+        Rename => app.rename_selected(wid),
         Reveal => {
             if let Some(p) = app.windows[&wid].tab().path.clone() {
                 crate::platform::reveal_in_file_manager(&p);
@@ -719,6 +655,12 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         }
         SelectAll => {
             let w = app.windows.get_mut(&wid).unwrap();
+            if let Overlay::Gallery(g) = &mut w.overlay {
+                let q = crate::view::palette::Query::parse(&g.query);
+                g.picked = g.nav.entries.iter().filter(|e| q.matches(&e.path)).map(|e| e.path.clone()).collect();
+                w.request_redraw();
+                return;
+            }
             let tab = w.tab_mut();
             if let Some(m) = tab.media() {
                 let d = m.player.snapshot().duration;
@@ -844,17 +786,21 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         }
         Export => {
             let w = app.windows.get_mut(&wid).unwrap();
+            if matches!(w.overlay, Overlay::Gallery(_)) || w.tab().is_image() {
+                app.export_selected(wid);
+                return;
+            }
             let Some(m) = w.tab().media() else { return };
             let audio_only = m.kind == MediaKind::Audio;
             let use_trim = w.tab().av.trim.is_some() || w.tab().av.sel.is_some();
             w.overlay = Overlay::Export(ExportState { audio_only, format: 0, use_trim });
         }
-        Settings => app.windows.get_mut(&wid).unwrap().overlay = Overlay::Settings { scroll: 0.0 },
+        Settings => app.windows.get_mut(&wid).unwrap().open_dialog(Overlay::Settings { scroll: 0.0 }),
         Keybindings => {
-            app.windows.get_mut(&wid).unwrap().overlay = Overlay::Shortcuts(ShortcutsState { filter: String::new(), scroll: 0.0, capturing: None });
+            app.windows.get_mut(&wid).unwrap().open_dialog(Overlay::Shortcuts(ShortcutsState { filter: String::new(), scroll: 0.0, capturing: None }));
             app.windows.get_mut(&wid).unwrap().ui.focus_requested = Some(crate::ui::id("shortcuts.filter"));
         }
-        About => app.windows.get_mut(&wid).unwrap().overlay = Overlay::About,
+        About => app.windows.get_mut(&wid).unwrap().open_dialog(Overlay::About),
         Quit => app.quit = true,
         PinFolder => {
             let dir = app.windows[&wid].tab().nav.dir.clone().or_else(|| match &app.windows[&wid].overlay {

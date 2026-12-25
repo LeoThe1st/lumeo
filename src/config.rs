@@ -89,6 +89,13 @@ pub struct Config {
     pub update_skipped: String,
     /// Go to the next photo after rating or flagging one.
     pub mark_advance: bool,
+    /// Export of photos: JPEG quality, longest side (0 = as it is) and
+    /// whether to take the RAW file of a pair.
+    pub export_quality: u8,
+    pub export_side: u32,
+    pub export_raw: bool,
+    /// Where photos were last copied or moved to.
+    pub last_target: Option<PathBuf>,
     pub recent: Vec<RecentEntry>,
     pub pinned: Vec<PathBuf>,
     pub window: Option<WindowGeom>,
@@ -125,6 +132,10 @@ impl Default for Config {
             update_checked: 0,
             update_skipped: String::new(),
             mark_advance: false,
+            export_quality: 90,
+            export_side: 0,
+            export_raw: false,
+            last_target: None,
             recent: Vec::new(),
             pinned: Vec::new(),
             window: None,

@@ -43,6 +43,7 @@ pub fn main_menu(cx: &Cx) -> Vec<MenuItem> {
         MenuItem::cmd(t("menu.gallery"), k(Command::Gallery), Some(Icon::Grid), Command::Gallery),
         MenuItem::cmd(crate::i18n::command_name(Command::Filter), k(Command::Filter), Some(Icon::Filter), Command::Filter),
         MenuItem::cmd(crate::i18n::command_name(Command::Compare), k(Command::Compare), Some(Icon::Compare), Command::Compare),
+        MenuItem::cmd(crate::i18n::command_name(Command::DeleteRejected), k(Command::DeleteRejected), Some(Icon::Trash), Command::DeleteRejected),
         MenuItem::cmd(t("menu.palette"), k(Command::Palette), Some(Icon::Search), Command::Palette),
         MenuItem::Separator,
         MenuItem::Header(t("menu.sort").to_string()),

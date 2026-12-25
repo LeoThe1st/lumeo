@@ -264,7 +264,7 @@ impl App {
     pub fn restart_updated(&mut self, wid: WindowId) {
         if let Some(w) = self.windows.values_mut().find(|w| w.tabs.iter().any(|t| t.edit.dirty())) {
             let yes = crate::window::Action::run(|app, _| app.restart_now());
-            w.overlay = crate::window::Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").into(), yes: Some(yes) });
+            w.open_dialog(crate::window::Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").into(), yes: Some(yes) }));
             w.window.focus_window();
             w.request_redraw();
             return;

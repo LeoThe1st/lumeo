@@ -248,6 +248,7 @@ pub fn open_context_menu(ui: &Ui, cx: &mut Cx, w: &mut Win) {
         }
         items.push(MenuItem::cmd(t("ctx.properties"), k(Command::Properties), Some(Icon::Info), Command::Properties));
         items.push(MenuItem::Separator);
+        super::files::file_items(&mut items, tab.image().is_some(), &k);
         items.push(MenuItem::cmd(t("ctx.delete"), k(Command::Delete), Some(Icon::Trash), Command::Delete));
     }
     items.push(MenuItem::cmd(t("ctx.paste"), k(Command::Paste), None, Command::Paste));
