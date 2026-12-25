@@ -502,6 +502,8 @@ fn settings(ui: &mut Ui, cx: &mut Cx, area: Rect, scroll: &mut f32) -> bool {
         crate::platform::open_with_default(&d);
     }
     y += bh + ui.sp(14.0);
+    changed |= ui.toggle(full(y), id("set.updates"), &mut c.check_updates, t("settings.updates"));
+    y += rh + ui.sp(6.0);
     let gpu = format!("{}: {}", t("settings.gpu"), cx.renderer.adapter_name);
     ui.text_in(Rect::from_xywh(x, y, wdt, ui.sp(20.0)), &gpu, ui.font(11.5), th.text_faint, Align::Start);
     y += ui.sp(30.0);
@@ -643,6 +645,24 @@ fn about(ui: &mut Ui, cx: &mut Cx, area: Rect) -> bool {
     let r = Rect::from_xywh(body.x0 + pad, card.y1 - ui.sp(52.0), ui.sp(170.0), ui.sp(32.0));
     if ui.button(r, id("about.log"), t("about.log"), false).clicked {
         cx.cmd(Command::OpenLog);
+    }
+    let b = Rect::from_xywh(r.x1 + ui.sp(10.0), r.y0, body.x1 - pad - r.x1 - ui.sp(10.0), r.h());
+    use crate::update::Status;
+    match &cx.updates.status {
+        Status::Found(rel) => {
+            let label = format!("{} {}", t("update.download"), rel.version);
+            if ui.button(b, id("about.download"), &label, true).clicked {
+                cx.run(|app, wid| app.download_update(wid));
+            }
+        }
+        Status::Checking => {
+            ui.text_in(b, t("update.checking"), ui.font(13.0), th.text_dim, Align::Center);
+        }
+        _ => {
+            if ui.button(b, id("about.update"), t("update.check"), false).clicked {
+                cx.cmd(Command::CheckUpdates);
+            }
+        }
     }
     !close
 }

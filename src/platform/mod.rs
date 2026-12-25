@@ -110,6 +110,30 @@ pub fn open_with_default(path: &Path) {
     }
 }
 
+/// Open a web page in the browser.
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    windows::open_url(url);
+    #[cfg(not(windows))]
+    open_with_default(Path::new(url));
+}
+
+/// Fetch a small file from the web.
+pub fn http_get(url: &str, agent: &str) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        windows::http_get(url, agent)
+    }
+    #[cfg(not(windows))]
+    {
+        let o = std::process::Command::new("curl")
+            .args(["-fsSL", "--max-time", "20", "--max-filesize", "1048576", "-A", agent, "--", url])
+            .output()
+            .map_err(|e| format!("curl: {e}"))?;
+        if o.status.success() { Ok(o.stdout) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+    }
+}
+
 #[allow(unused_variables)]
 pub fn show_properties(path: &Path) -> bool {
     #[cfg(windows)]

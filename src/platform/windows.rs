@@ -634,3 +634,64 @@ mod tests {
         assert!(!is_removable(Path::new("C:\\Windows")));
     }
 }
+
+pub fn open_url(url: &str) {
+    unsafe {
+        ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Fetch a small file with the system's proxy settings and certificates.
+pub fn http_get(url: &str, agent: &str) -> Result<Vec<u8>, String> {
+    use windows::Win32::Networking::WinHttp::*;
+    struct Handle(*mut core::ffi::c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+    let open = |h: *mut core::ffi::c_void| if h.is_null() { Err(windows::core::Error::from_thread().to_string()) } else { Ok(Handle(h)) };
+    let e = |e: windows::core::Error| e.to_string();
+
+    let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(r), _) => (true, r),
+        (_, Some(r)) => (false, r),
+        _ => return Err("bad address".into()),
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = match host.split_once(':') {
+        Some((h, p)) => (h, p.parse().map_err(|_| "bad port")?),
+        None => (host, if secure { 443 } else { 80 }),
+    };
+    unsafe {
+        let session = open(WinHttpOpen(&HSTRING::from(agent), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 15_000).map_err(e)?;
+        let conn = open(WinHttpConnect(session.0, &HSTRING::from(host), port, 0))?;
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let path = HSTRING::from(format!("/{path}"));
+        let req = open(WinHttpOpenRequest(conn.0, windows::core::w!("GET"), &path, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags))?;
+        WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(e)?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(e)?;
+        let (mut status, mut len) = (0u32, 4u32);
+        let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+        WinHttpQueryHeaders(req.0, what, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut len, std::ptr::null_mut()).map_err(e)?;
+        if status != 200 {
+            return Err(format!("the server answered {status}"));
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let mut n = 0u32;
+            WinHttpReadData(req.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n).map_err(e)?;
+            if n == 0 {
+                return Ok(out);
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+            if out.len() > 1 << 20 {
+                return Err("the answer is too long".into());
+            }
+        }
+    }
+}

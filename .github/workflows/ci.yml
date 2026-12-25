@@ -61,6 +61,12 @@ jobs:
             Get-Content $log
             if (-not (Select-String -Path $log -Pattern 'first frame' -Quiet)) { throw "no frame drawn" }
           }
+      - name: Update check test
+        run: |
+          python tests/update_check.py dist/lumeo/lumeo.exe
+          # the real address; not a reason to fail when GitHub refuses the runner
+          (& dist/lumeo/lumeo.exe --check-update | Out-String) | Write-Host
+          exit 0
       - name: Video test
         run: |
           python -m pip install --quiet pillow

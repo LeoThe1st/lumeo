@@ -620,6 +620,42 @@ pub fn filmstrip(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     }
 }
 
+/// "Lumeo 1.2.3 is out" in the corner, until it is answered.
+pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
+    let crate::update::Status::Found(rel) = &cx.updates.status else { return };
+    if !cx.updates.notice {
+        return;
+    }
+    let th = ui.th.clone();
+    let pad = ui.sp(14.0);
+    let text = ui.layout(&t("update.found").replace("{}", &rel.version), ui.font(13.5).bold());
+    let news = ui.layout(t("update.news"), ui.font(13.0));
+    let get = ui.layout(t("update.download"), ui.font(13.0));
+    let (nw, gw) = (news.w + ui.sp(26.0), get.w + ui.sp(26.0));
+    let x = ui.sp(26.0);
+    let wdt = (text.w + x + ui.sp(8.0)).max(nw + gw + ui.sp(8.0)) + pad * 2.0;
+    let h = ui.sp(92.0);
+    if area.w() < wdt + pad * 2.0 || area.h() < h + pad * 2.0 {
+        return;
+    }
+    let r = Rect::from_xywh(area.x1 - wdt - pad, area.y0 + pad, wdt, h).round();
+    ui.block(r);
+    ui.dl.shadow(r.translate(vec2(0.0, 2.0)), ui.sp(10.0), ui.sp(18.0), th.shadow.alpha(0.6));
+    ui.dl.rect_border(r, th.surface, ui.sp(10.0), 1.0, th.border);
+    ui.dl.text_layout(&text, vec2(r.x0 + pad, r.y0 + pad), th.text);
+    let c = Rect::from_xywh(r.x1 - x - ui.sp(8.0), r.y0 + ui.sp(9.0), x, x);
+    if ui.icon_button(c, id("update.skip"), Icon::Close, t("update.skip")).clicked {
+        cx.run(|app, _| app.skip_update());
+    }
+    let (bh, y) = (ui.sp(30.0), r.y1 - pad - ui.sp(30.0));
+    if ui.button(Rect::from_xywh(r.x1 - pad - gw, y, gw, bh), id("update.download"), t("update.download"), true).clicked {
+        cx.run(|app, wid| app.download_update(wid));
+    }
+    if ui.button(Rect::from_xywh(r.x1 - pad - gw - ui.sp(8.0) - nw, y, nw, bh), id("update.news"), t("update.news"), false).clicked {
+        crate::platform::open_url(&rel.page);
+    }
+}
+
 pub fn toasts(ui: &mut Ui, w: &mut Win, area: Rect) {
     if w.toasts.is_empty() {
         return;

@@ -64,7 +64,7 @@ for mode, gpu, env in (("gpu", True, {}), ("memory", False, {}), ("lost", True, 
     cfg = os.path.join(out, "cfg-" + mode)
     os.makedirs(cfg, exist_ok=True)
     with open(os.path.join(cfg, "config.json"), "w") as f:
-        json.dump({"video_gpu": gpu, "autoplay_video": True, "loop_video": True}, f)
+        json.dump({"video_gpu": gpu, "autoplay_video": True, "loop_video": True, "check_updates": False}, f)
     env = {**os.environ, **env, "LUMEO_CONFIG_DIR": cfg, "LUMEO_MULTI_INSTANCE": "1", "RUST_LOG": "lumeo=info"}
     p = subprocess.Popen([exe, clip], env=env, stderr=subprocess.DEVNULL)
     ok = False

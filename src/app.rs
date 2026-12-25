@@ -113,6 +113,7 @@ pub struct App {
     pub pages: HashMap<PathBuf, (Arc<crate::gfx::GpuImage>, Instant)>,
     pub profiler: Option<Profiler>,
     pub first_frame_done: bool,
+    pub updates: crate::update::Updates,
     pub watcher: Option<FolderWatcher>,
     pub awake: Awake,
     pub marks: crate::media::marks::Marks,
@@ -159,6 +160,7 @@ impl App {
             pages: HashMap::new(),
             profiler: std::env::var_os("LUMEO_PROFILE").map(|_| Profiler::default()),
             first_frame_done: false,
+            updates: Default::default(),
             watcher: None,
             awake: Awake::Normal,
         }
@@ -316,7 +318,7 @@ impl App {
         }
     }
 
-    fn target_window(&self) -> Option<WindowId> {
+    pub fn target_window(&self) -> Option<WindowId> {
         self.last_active.filter(|id| self.windows.contains_key(id)).or_else(|| self.windows.keys().next().copied())
     }
 
@@ -775,6 +777,7 @@ impl App {
                     self.update_title(wid);
                 }
             }
+            Msg::Update(result) => self.update_checked(result),
             Msg::Toast { text, error } => {
                 if let Some(id) = self.target_window() {
                     if let Some(w) = self.windows.get_mut(&id) {
@@ -1728,6 +1731,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         // persist config at most every 2 seconds
+        if let Some(t) = self.auto_check_updates() {
+            next = Some(next.map_or(t, |n| n.min(t)));
+        }
         if self.config_dirty && now - self.config_saved_at > Duration::from_secs(2) {
             self.config.save();
             self.config_dirty = false;

@@ -30,6 +30,8 @@ pub enum Msg {
     /// A folder that changed, listed again for every tab that shows it.
     Relisted { listing: Listing },
     MonitorColor { window: winit::window::WindowId, profile: Option<Arc<crate::color::Profile>> },
+    /// What the update check found.
+    Update(Result<Option<crate::update::Release>, String>),
     OpenPaths { paths: Vec<PathBuf>, new_window: bool },
 }
 

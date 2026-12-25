@@ -19,6 +19,7 @@ mod photo;
 mod platform;
 mod tab;
 mod ui;
+mod update;
 mod view;
 mod window;
 
@@ -63,8 +64,9 @@ fn main() {
                 println!("lumeo {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
+            "--check-update" => std::process::exit(if update::print() { 0 } else { 1 }),
             "--help" | "-h" => {
-                println!("Usage: lumeo [--new-window] [--register | --unregister] [FILES OR FOLDERS...]");
+                println!("Usage: lumeo [--new-window] [--register | --unregister | --check-update] [FILES OR FOLDERS...]");
                 return;
             }
             _ => paths.push(PathBuf::from(a)),

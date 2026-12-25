@@ -129,6 +129,7 @@ commands! {
     Settings = "app.settings", Always, ["Ctrl+K Ctrl+,"];
     Keybindings = "app.keybindings", Always, ["Ctrl+K Ctrl+S"];
     About = "app.about", Always, [];
+    CheckUpdates = "app.checkUpdates", Always, [];
     Quit = "app.quit", Always, ["Ctrl+Q"];
     PinFolder = "gallery.pinFolder", Always, [];
     SortName = "sort.name", Always, [];

@@ -873,6 +873,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         SortType => set_sort(app, wid, Some(SortKey::Type)),
         SortExplorer => set_sort(app, wid, Some(SortKey::Explorer)),
         SortReverse => set_sort(app, wid, None),
+        CheckUpdates => app.check_updates(true),
         OpenLog => crate::platform::reveal_in_file_manager(&crate::logging::log_path()),
         RegisterAssoc => match crate::platform::register_file_associations() {
             Ok(()) => {

@@ -38,6 +38,7 @@ pub struct Cx<'a> {
     pub renderer: &'a Renderer,
     pub pages: &'a mut HashMap<PathBuf, (Arc<GpuImage>, Instant)>,
     pub marks: &'a crate::media::marks::Marks,
+    pub updates: &'a crate::update::Updates,
     pub actions: Vec<Action>,
     pub wid: WindowId,
     pub window_count: usize,
@@ -63,7 +64,7 @@ impl Cx<'_> {
 
 pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Color) {
     let window_count = app.windows.len();
-    let App { sh, windows, config, keymap, pages, marks, .. } = app;
+    let App { sh, windows, config, keymap, pages, marks, updates, .. } = app;
     let sh = sh.as_mut().unwrap();
     let crate::app::Shared { renderer, text, loader, thumbs, theme } = sh;
     let w = windows.get_mut(&wid).unwrap();
@@ -82,6 +83,7 @@ pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Colo
         renderer,
         pages,
         marks,
+        updates,
         actions: Vec::new(),
         wid,
         window_count,
@@ -179,6 +181,10 @@ fn frame(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
     }
     if !full && !w.maximized {
         chrome::resize_edges(ui, w);
+    }
+
+    if !full && w.slideshow.is_none() {
+        chrome::update_notice(ui, cx, content);
     }
 
     // ---- overlays & menus

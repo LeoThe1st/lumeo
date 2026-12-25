@@ -81,6 +81,12 @@ pub struct Config {
     pub resume: bool,
     /// Decode and draw videos on the graphics card.
     pub video_gpu: bool,
+    /// Look for a new version once a day.
+    pub check_updates: bool,
+    /// When that was last done (seconds since 1970).
+    pub update_checked: u64,
+    /// The version whose notice was closed.
+    pub update_skipped: String,
     /// Go to the next photo after rating or flagging one.
     pub mark_advance: bool,
     pub recent: Vec<RecentEntry>,
@@ -115,6 +121,9 @@ impl Default for Config {
             pair_raw: true,
             resume: true,
             video_gpu: true,
+            check_updates: true,
+            update_checked: 0,
+            update_skipped: String::new(),
             mark_advance: false,
             recent: Vec::new(),
             pinned: Vec::new(),
