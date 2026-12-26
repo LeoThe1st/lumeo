@@ -7,10 +7,12 @@ pub mod histogram;
 pub mod loader;
 pub mod marks;
 pub mod mpv;
+pub mod peek;
 pub mod player;
 pub mod raw;
 pub mod resume;
 pub mod thumbs;
+pub mod tracks;
 pub mod watch;
 
 use std::path::Path;

@@ -111,7 +111,7 @@ jobs:
       - name: Video test
         run: |
           python -m pip install --quiet pillow
-          python tests/video_check.py dist/lumeo/lumeo.exe tests/media/turned.mp4 video-test
+          python tests/video_check.py dist/lumeo/lumeo.exe tests/media/turned.mp4 tests/media/chapters.mkv video-test
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -52,6 +52,8 @@ pub enum Icon {
     Resize,
     Warning,
     Clock,
+    Subtitles,
+    Chapters,
     Keyboard,
     StepBack,
     StepForward,
@@ -318,6 +320,19 @@ pub fn draw_icon(dl: &mut DrawList, icon: Icon, rect: Rect, color: Color) {
             dl.polyline(&[p(8.0, 2.0), p(14.5, 13.5), p(1.5, 13.5), p(8.0, 2.0)], lw, color);
             dl.line(p(8.0, 6.0), p(8.0, 9.5), lw * 1.1, color);
             dl.circle(p(8.0, 11.6), 0.9 * s, color);
+        }
+        Icon::Subtitles => {
+            outline(dl, r(1.5, 3.0, 14.5, 13.0), 1.6 * s);
+            dl.line(p(4.0, 7.6), p(5.6, 7.6), lw, color);
+            dl.line(p(7.4, 7.6), p(12.0, 7.6), lw, color);
+            dl.line(p(4.0, 10.4), p(8.6, 10.4), lw, color);
+            dl.line(p(10.4, 10.4), p(12.0, 10.4), lw, color);
+        }
+        Icon::Chapters => {
+            for y in [4.0, 8.0, 12.0] {
+                dl.circle(p(3.0, y), 1.0 * s, color);
+                dl.line(p(5.8, y), p(13.8, y), lw, color);
+            }
         }
         Icon::Clock => {
             dl.ring(p(8.0, 8.0), 6.0 * s, lw, color);

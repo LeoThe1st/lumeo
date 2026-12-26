@@ -1,8 +1,9 @@
 """Plays a clip in the packaged program and looks at the screen (Windows, CI).
 
-    video_check.py lumeo.exe clip.mp4 output-directory
+    video_check.py lumeo.exe clip.mp4 chapters.mkv output-directory
 
 The clip shows red | green over blue | white and is stored lying on its side.
+The other one is red, then green, then blue, with subtitles in a file next to it.
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -14,7 +15,7 @@ import time
 
 from PIL import ImageGrab
 
-exe, clip, out = (os.path.abspath(a) for a in sys.argv[1:4])
+exe, clip, chapters, out = (os.path.abspath(a) for a in sys.argv[1:5])
 os.makedirs(out, exist_ok=True)
 user32 = ctypes.windll.user32
 user32.SetProcessDPIAware()
@@ -93,6 +94,50 @@ for mode, gpu, env in (("gpu", True, {}), ("memory", False, {}), ("lost", True, 
     print(f"  picture {ok}, window {bool(hwnd)}, alive {alive}, on the graphics card {on_gpu}, gave up {lost}")
     if not (ok and hwnd and alive and (on_gpu, lost) == expected):
         failed.append(mode)
+
+print("--- timeline")
+cfg = os.path.join(out, "cfg-timeline")
+os.makedirs(cfg, exist_ok=True)
+with open(os.path.join(cfg, "config.json"), "w") as f:
+    json.dump({"autoplay_video": False, "check_updates": False}, f)
+env = {**os.environ, "LUMEO_CONFIG_DIR": cfg, "LUMEO_MULTI_INSTANCE": "1", "RUST_LOG": "lumeo=debug"}
+p = subprocess.Popen([exe, chapters], env=env, stderr=subprocess.DEVNULL)
+red = subtitles = preview = False
+for _ in range(20):
+    time.sleep(1)
+    red = look("timeline")["red"]
+    if red or p.poll() is not None:
+        break
+hwnd = window_of(p.pid)
+if red and hwnd:
+    user32.SetWindowPos(hwnd, 0, 20, 20, 900, 650, 4)
+    time.sleep(1.5)
+    red = look("timeline")["red"]
+    # white letters over the red
+    part = ImageGrab.grab().convert("RGB").crop(red)
+    subtitles = sum(n for n, c in part.getcolors(1 << 24) if min(c) > 200) > 200
+    size, corner = wt.RECT(), wt.POINT(0, 0)
+    user32.GetClientRect(hwnd, ctypes.byref(size))
+    user32.ClientToScreen(hwnd, ctypes.byref(corner))
+    y = corner.y + size.bottom - 52
+    for x in (0.5, 0.8, 0.9):
+        user32.SetCursorPos(corner.x + int(size.right * x), y)
+        time.sleep(0.3)
+    for _ in range(10):
+        time.sleep(0.5)
+        b = look("timeline-hover")
+        # the frame over the timeline is blue, the video is still red
+        preview = bool(b["blue"] and b["red"] and b["blue"][0] > corner.x + size.right / 2)
+        if preview:
+            break
+alive = p.poll() is None
+p.kill()
+p.wait()
+with open(os.path.join(cfg, "lumeo.log"), encoding="utf-8", errors="replace") as f:
+    print("".join(l for l in f if "timeline" in l or "WARN" in l or "ERROR" in l))
+print(f"  subtitles {subtitles}, preview {preview}, alive {alive}")
+if not (subtitles and preview and alive):
+    failed.append("timeline")
 
 if failed:
     sys.exit("failed: " + ", ".join(failed))

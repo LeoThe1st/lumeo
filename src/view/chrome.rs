@@ -117,7 +117,7 @@ pub fn title_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     let resp = ui.icon_button(mb, id("menu.main"), Icon::Menu, t("tip.menu"));
     if resp.clicked {
         let items = main_menu(cx);
-        w.menu = Some(Menu { pos: vec2(mb.x0, mb.y1 + ui.sp(4.0)), items, opened: Instant::now() });
+        w.menu = Some(Menu { pos: vec2(mb.x0, mb.y1 + ui.sp(4.0)), items, opened: Instant::now(), scroll: 0.0 });
     }
 
     // tabs
@@ -206,7 +206,7 @@ pub fn title_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         }
         if resp.right_clicked {
             let items = tab_menu(i, n, cx);
-            w.menu = Some(Menu { pos: ui.inp.mouse, items, opened: Instant::now() });
+            w.menu = Some(Menu { pos: ui.inp.mouse, items, opened: Instant::now(), scroll: 0.0 });
         }
     }
     ui.dl.pop_clip();
@@ -286,7 +286,7 @@ pub fn title_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         }
         if resp.right_clicked {
             let items = main_menu(cx);
-            w.menu = Some(Menu { pos: ui.inp.mouse, items, opened: Instant::now() });
+            w.menu = Some(Menu { pos: ui.inp.mouse, items, opened: Instant::now(), scroll: 0.0 });
         }
     }
 }
@@ -761,6 +761,8 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
         .sum::<f32>()
         + pad * 2.0;
     let s = ui.screen();
+    let content_h = height;
+    let height = content_h.min(s.h() - 8.0);
     let mut x = m.pos.x;
     let mut y = m.pos.y;
     if x + width > s.x1 - 4.0 {
@@ -778,7 +780,16 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
     }
     ui.dl.shadow(r.translate(vec2(0.0, ui.sp(4.0))), ui.sp(10.0), ui.sp(20.0), th.shadow.alpha(a));
     ui.dl.rect_border(r, th.surface.alpha(a), ui.sp(8.0), 1.0, th.border);
-    let mut yy = r.y0 + pad;
+    let over = content_h - height;
+    if over > 0.5 {
+        if r.contains(ui.inp.mouse) {
+            m.scroll -= ui.inp.wheel.y * row_h * 2.0;
+        }
+        m.scroll -= ui.touch_scroll(r);
+    }
+    m.scroll = m.scroll.clamp(0.0, over.max(0.0));
+    ui.dl.push_clip(r.shrink2(0.0, 1.0));
+    let mut yy = r.y0 + pad - m.scroll;
     let mut chosen: Option<usize> = None;
     for (i, it) in m.items.iter().enumerate() {
         match it {
@@ -793,7 +804,7 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
             }
             MenuItem::Item { label, shortcut, icon, enabled, checked, .. } => {
                 let ir = Rect::new(r.x0 + pad, yy, r.x1 - pad, yy + row_h);
-                let resp = ui.interact(ir, id(("menuitem", i)));
+                let resp = ui.interact(ir.intersect(&r), id(("menuitem", i)));
                 if resp.hovered && *enabled {
                     ui.dl.rect(ir, th.hover, ui.sp(5.0));
                 }
@@ -818,6 +829,11 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx, w: &mut Win) {
                 yy += row_h;
             }
         }
+    }
+    ui.dl.pop_clip();
+    if over > 0.5 {
+        let bar = ui.vscrollbar(r.shrink2(0.0, pad), id("menu.sb"), m.scroll, content_h);
+        m.scroll = bar;
     }
     let close = super::clicked_outside(ui, r) && age > 0.05;
     if let Some(i) = chosen {

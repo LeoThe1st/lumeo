@@ -133,6 +133,11 @@ commands! {
     ToggleLoop = "media.loop", Av, ["Ctrl+L"];
     CycleAudio = "media.cycleAudio", Av, ["Shift+A"];
     CycleSubtitle = "media.cycleSubtitle", Av, ["S"];
+    OpenSubtitles = "media.openSubtitles", Av, [];
+    SubsEarlier = "media.subsEarlier", Av, ["G"];
+    SubsLater = "media.subsLater", Av, ["H"];
+    PrevChapter = "media.prevChapter", Av, ["Shift+PageUp"];
+    NextChapter = "media.nextChapter", Av, ["Shift+PageDown"];
     Export = "media.export", Always, ["Ctrl+Shift+E"];
     Settings = "app.settings", Always, ["Ctrl+K Ctrl+,"];
     Keybindings = "app.keybindings", Always, ["Ctrl+K Ctrl+S"];

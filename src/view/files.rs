@@ -348,7 +348,7 @@ pub fn open_selection_menu(app: &mut crate::app::App, wid: winit::window::Window
     }
     items.push(item(Command::SelectAll, None));
     let Some(w) = app.windows.get_mut(&wid) else { return };
-    w.menu = Some(Menu { pos, items, opened: Instant::now() });
+    w.menu = Some(Menu { pos, items, opened: Instant::now(), scroll: 0.0 });
     w.request_redraw();
 }
 

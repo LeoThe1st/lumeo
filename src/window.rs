@@ -46,6 +46,8 @@ pub struct Menu {
     pub pos: Vec2,
     pub items: Vec<MenuItem>,
     pub opened: Instant,
+    /// For menus taller than the window.
+    pub scroll: f32,
 }
 
 pub struct Toast {

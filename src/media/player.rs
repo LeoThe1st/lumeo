@@ -7,6 +7,7 @@
 
 use super::loader::Waker;
 use super::mpv::{self, Handle};
+use super::tracks::{self, Chapter, Track, TrackKind};
 use crate::gfx::{GpuTexture, Uploader};
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,12 @@ pub struct PlayerState {
     pub gain_db: f64,
     /// Hardware decoder in use; empty or "no" when the processor decodes.
     pub hwdec: String,
+    pub tracks: Arc<Vec<Track>>,
+    pub chapters: Arc<Vec<Chapter>>,
+    /// Seconds that subtitles come later.
+    pub sub_delay: f64,
+    /// Subtitle files to add once the video is open.
+    waiting_subs: Vec<String>,
 }
 
 impl PlayerState {
@@ -103,7 +110,7 @@ struct RenderReq {
     serial: u64,
 }
 
-struct RenderShared {
+pub(super) struct RenderShared {
     req: Mutex<RenderReq>,
     cv: Condvar,
     /// Frames are drawn on the graphics card.
@@ -111,8 +118,9 @@ struct RenderShared {
 }
 
 /// How frames are made. Belongs to the render thread.
-enum Output {
-    Memory { ctx: *mut c_void, buf: Vec<u8>, turned: Vec<u8> },
+pub(super) enum Output {
+    /// `block`: wait until it is time for the frame to be seen.
+    Memory { ctx: *mut c_void, buf: Vec<u8>, turned: Vec<u8>, block: c_int },
     #[cfg(windows)]
     Gpu { ctx: *mut c_void, gpu: crate::gfx::video::VideoGpu },
 }
@@ -166,6 +174,9 @@ const OBS_FPS: u64 = 14;
 const OBS_ALBUMART: u64 = 15;
 const OBS_HWDEC: u64 = 16;
 const OBS_ROTATE: u64 = 17;
+const OBS_TRACKS: u64 = 18;
+const OBS_CHAPTERS: u64 = 19;
+const OBS_SUB_DELAY: u64 = 20;
 
 impl Player {
     pub fn open(path: &Path, opts: Options, waker: Waker) -> Result<Player, String> {
@@ -184,6 +195,7 @@ impl Player {
         let _ = handle.set_option("load-scripts", "no");
         let _ = handle.set_option("ytdl", "no");
         let _ = handle.set_option("sub-auto", "fuzzy");
+        let _ = handle.set_option("sub-file-paths", if cfg!(windows) { "subs;subtitles" } else { "subs:subtitles:Subs:Subtitles" });
         let _ = handle.set_option("audio-display", "embedded-first");
         let _ = handle.set_option("image-display-duration", "inf");
         let _ = handle.set_option("hr-seek", "yes");
@@ -235,6 +247,9 @@ impl Player {
             (OBS_ALBUMART, "current-tracks/video/albumart", mpv::FORMAT_FLAG),
             (OBS_ROTATE, "current-tracks/video/demux-rotation", mpv::FORMAT_INT64),
             (OBS_HWDEC, "hwdec-current", mpv::FORMAT_STRING),
+            (OBS_TRACKS, "track-list", mpv::FORMAT_NONE),
+            (OBS_CHAPTERS, "chapter-list", mpv::FORMAT_NONE),
+            (OBS_SUB_DELAY, "sub-delay", mpv::FORMAT_DOUBLE),
         ] {
             handle.observe(id, name, fmt);
         }
@@ -243,10 +258,11 @@ impl Player {
         let render_thread = {
             let render = render.clone();
             let handle = handle.clone();
+            let state = state.clone();
             let waker = waker.clone();
             std::thread::Builder::new()
                 .name("mpv-render".into())
-                .spawn(move || render_loop(handle, output, render, waker))
+                .spawn(move || render_loop(handle, output, render, state, waker))
                 .map_err(|e| e.to_string())?
         };
 
@@ -257,10 +273,11 @@ impl Player {
             let state = state.clone();
             let waker = waker.clone();
             let quit = quit_events.clone();
+            let render = render.clone();
             let remember = resume.then(|| path.to_path_buf());
             std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(handle, state, waker, quit, remember))
+                .spawn(move || event_loop(handle, state, render, waker, quit, remember))
                 .map_err(|e| e.to_string())?
         };
 
@@ -398,8 +415,27 @@ impl Player {
         self.handle.command(&["screenshot-to-file", &p, "video"])
     }
 
-    pub fn cycle(&self, prop: &str) {
-        let _ = self.handle.command(&["cycle", prop]);
+    /// Show subtitles from a file.
+    pub fn add_subtitles(&self, file: &Path) -> Result<(), String> {
+        let f = file.to_string_lossy().into_owned();
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.loaded {
+                st.waiting_subs.push(f);
+                return Ok(());
+            }
+        }
+        self.handle.command(&["sub-add", &f, "select"])
+    }
+
+    /// `None` turns subtitles off.
+    pub fn select_track(&self, kind: TrackKind, id: Option<i64>) {
+        let prop = if kind == TrackKind::Audio { "aid" } else { "sid" };
+        let _ = self.handle.set_str(prop, &id.map_or("no".into(), |i| i.to_string()));
+    }
+
+    pub fn set_sub_delay(&self, s: f64) {
+        self.handle.set_f64("sub-delay", s);
     }
 }
 
@@ -434,7 +470,7 @@ impl Drop for Player {
     }
 }
 
-fn create_context(handle: &Handle, render: &Arc<RenderShared>, api_type: &std::ffi::CStr, extra: Option<mpv::mpv_render_param>) -> Result<*mut c_void, String> {
+pub(super) fn create_context(handle: &Handle, render: Option<&Arc<RenderShared>>, api_type: &std::ffi::CStr, extra: Option<mpv::mpv_render_param>) -> Result<*mut c_void, String> {
     let end = || mpv::mpv_render_param { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() };
     let mut params = [
         mpv::mpv_render_param { kind: mpv::RENDER_PARAM_API_TYPE, data: api_type.as_ptr() as *mut c_void },
@@ -446,11 +482,13 @@ fn create_context(handle: &Handle, render: &Arc<RenderShared>, api_type: &std::f
     if r < 0 {
         return Err(format!("mpv render context: {}", handle.err(r)));
     }
-    unsafe { (handle.api.render_context_set_update_callback)(ctx, Some(on_render_update), Arc::as_ptr(render) as *mut c_void) };
+    if let Some(render) = render {
+        unsafe { (handle.api.render_context_set_update_callback)(ctx, Some(on_render_update), Arc::as_ptr(render) as *mut c_void) };
+    }
     Ok(ctx)
 }
 
-fn free_context(handle: &Handle, ctx: *mut c_void) {
+pub(super) fn free_context(handle: &Handle, ctx: *mut c_void) {
     unsafe {
         (handle.api.render_context_set_update_callback)(ctx, None, std::ptr::null_mut());
         (handle.api.render_context_free)(ctx);
@@ -461,9 +499,9 @@ fn memory_output(handle: &Handle, render: &Arc<RenderShared>) -> Result<Output, 
     let _ = handle.set_str("hwdec", "auto-copy-safe");
     // turning is up to us here: mpv wouldn't, and older ones even crash
     let _ = handle.set_str("video-rotate", "no");
-    let ctx = create_context(handle, render, c"sw", None)?;
+    let ctx = create_context(handle, Some(render), c"sw", None)?;
     render.gpu.store(false, Ordering::Relaxed);
-    Ok(Output::Memory { ctx, buf: Vec::new(), turned: Vec::new() })
+    Ok(Output::Memory { ctx, buf: Vec::new(), turned: Vec::new(), block: 1 })
 }
 
 #[cfg(windows)]
@@ -472,7 +510,7 @@ fn gpu_output(handle: &Handle, render: &Arc<RenderShared>, up: &Uploader) -> Res
     let mut init = mpv::mpv_d3d11_init_params { device: gpu.device_ptr() };
     let param = mpv::mpv_render_param { kind: mpv::RENDER_PARAM_D3D11_INIT_PARAMS, data: &mut init as *mut _ as *mut c_void };
     // fails with an older libmpv
-    let ctx = create_context(handle, render, c"d3d11", Some(param))?;
+    let ctx = create_context(handle, Some(render), c"d3d11", Some(param))?;
     let _ = handle.set_str("hwdec", "auto-safe");
     // the texture already has the shape of the video
     let _ = handle.set_str("keepaspect", "no");
@@ -487,7 +525,7 @@ fn gpu_output(_: &Handle, _: &Arc<RenderShared>, _: &Uploader) -> Result<Output,
 }
 
 impl Output {
-    fn ctx(&self) -> *mut c_void {
+    pub(super) fn ctx(&self) -> *mut c_void {
         match self {
             Output::Memory { ctx, .. } => *ctx,
             #[cfg(windows)]
@@ -497,11 +535,11 @@ impl Output {
 
     /// Draw the current frame, `w` x `h` as shown. `Ok(None)`: this one is
     /// dropped.
-    fn render(&mut self, handle: &Handle, w: u32, h: u32, rotate: i64) -> Result<Option<FramePixels>, String> {
+    pub(super) fn render(&mut self, handle: &Handle, w: u32, h: u32, rotate: i64) -> Result<Option<FramePixels>, String> {
         let api = handle.api;
         let end = mpv::mpv_render_param { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() };
         match self {
-            Output::Memory { ctx, buf, turned } => {
+            Output::Memory { ctx, buf, turned, block } => {
                 let (w, h) = if rotate % 180 == 90 { (h, w) } else { (w, h) };
                 let mut stride = w as usize * 4;
                 buf.resize(stride * h as usize, 0);
@@ -511,6 +549,7 @@ impl Output {
                     mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_FORMAT, data: c"rgb0".as_ptr() as *mut c_void },
                     mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_STRIDE, data: &mut stride as *mut usize as *mut c_void },
                     mpv::mpv_render_param { kind: mpv::RENDER_PARAM_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
+                    mpv::mpv_render_param { kind: mpv::RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: block as *mut c_int as *mut c_void },
                     end,
                 ];
                 let r = unsafe { (api.render_context_render)(*ctx, params.as_mut_ptr()) };
@@ -546,7 +585,7 @@ impl Output {
     }
 }
 
-fn render_loop(handle: Arc<Handle>, mut out: Output, shared: Arc<RenderShared>, waker: Waker) {
+fn render_loop(handle: Arc<Handle>, mut out: Output, shared: Arc<RenderShared>, state: Arc<Mutex<PlayerState>>, waker: Waker) {
     let api = handle.api;
     let mut failed = 0;
     // for tests: the graphics card gives up after a while
@@ -569,13 +608,17 @@ fn render_loop(handle: Arc<Handle>, mut out: Output, shared: Arc<RenderShared>, 
         if flags & mpv::RENDER_UPDATE_FRAME == 0 && !resized {
             continue;
         }
-        let mut dw = handle.get_i64("dwidth").unwrap_or(0) as u32;
-        let mut dh = handle.get_i64("dheight").unwrap_or(0) as u32;
-        let rotate = handle.get_i64("current-tracks/video/demux-rotation").unwrap_or(0).rem_euclid(360);
-        if rotate % 180 == 90 {
-            std::mem::swap(&mut dw, &mut dh);
-        }
+        // asking mpv while a frame waits to be drawn blocks both for 200 ms
+        let (dw, dh, rotate) = {
+            let st = state.lock().unwrap();
+            (st.video_w, st.video_h, st.rotate.rem_euclid(360))
+        };
         if dw == 0 || dh == 0 {
+            // mpv tells the size once the first frame is drawn; it is drawn
+            // again then
+            if out.render(&handle, 16, 16, 0).is_ok() {
+                unsafe { (api.render_context_report_swap)(out.ctx()) };
+            }
             continue;
         }
         let gpu = shared.gpu.load(Ordering::Relaxed);
@@ -637,9 +680,10 @@ fn render_loop(handle: Arc<Handle>, mut out: Output, shared: Arc<RenderShared>, 
     free_context(&handle, out.ctx());
 }
 
-fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker, quit: Arc<AtomicBool>, remember: Option<PathBuf>) {
+fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, render: Arc<RenderShared>, waker: Waker, quit: Arc<AtomicBool>, remember: Option<PathBuf>) {
     let api = handle.api;
     let mut noted = 0.0f64;
+    let mut drawn = (0, 0, 0);
     loop {
         if quit.load(Ordering::SeqCst) {
             break;
@@ -687,6 +731,13 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
                 st.error = None;
                 st.ended = false;
                 st.info = info;
+                let subs = std::mem::take(&mut st.waiting_subs);
+                drop(st);
+                for f in subs {
+                    if let Err(e) = handle.command(&["sub-add", &f, "select"]) {
+                        log::warn!("subtitles {f}: {e}");
+                    }
+                }
             }
             mpv::EVENT_END_FILE => {
                 let ef = unsafe { &*(ev.data as *const mpv::mpv_event_end_file) };
@@ -756,6 +807,17 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
                     OBS_SEEKING => st.seeking = flag().unwrap_or(false),
                     OBS_FPS => st.fps = f64v().unwrap_or(0.0),
                     OBS_HWDEC => st.hwdec = strv().unwrap_or_default(),
+                    OBS_SUB_DELAY => st.sub_delay = f64v().unwrap_or(0.0),
+                    OBS_TRACKS => {
+                        drop(st);
+                        let list = Arc::new(tracks::read_tracks(&handle));
+                        state.lock().unwrap().tracks = list;
+                    }
+                    OBS_CHAPTERS => {
+                        drop(st);
+                        let list = Arc::new(tracks::read_chapters(&handle));
+                        state.lock().unwrap().chapters = list;
+                    }
                     OBS_ALBUMART => st.album_art = flag().unwrap_or(false),
                     OBS_METADATA => {
                         drop(st);
@@ -774,6 +836,16 @@ fn event_loop(handle: Arc<Handle>, state: Arc<Mutex<PlayerState>>, waker: Waker,
                 }
             }
             _ => {}
+        }
+        // the frame on screen may have been drawn before this was known
+        let shape = {
+            let st = state.lock().unwrap();
+            (st.video_w, st.video_h, st.rotate)
+        };
+        if shape != drawn {
+            drawn = shape;
+            render.req.lock().unwrap().resized = true;
+            render.cv.notify_one();
         }
         if changed {
             waker();

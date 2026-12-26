@@ -49,6 +49,11 @@ pub fn t(key: &str) -> &str {
 }
 
 /// Translate with `{0}`, `{1}` placeholders.
+/// A number as it is written in the language of the interface.
+pub fn decimal(n: String) -> String {
+    if lang() == Lang::Ru { n.replace('.', ",") } else { n }
+}
+
 pub fn tf(key: &str, args: &[&str]) -> String {
     let mut s = t(key).to_string();
     for (i, a) in args.iter().enumerate() {
@@ -537,6 +542,26 @@ static EN: &[(&str, &str)] = &[
     ("cmd.media.loop", "Toggle loop"),
     ("cmd.media.cycleAudio", "Next audio track"),
     ("cmd.media.cycleSubtitle", "Next subtitle track"),
+    ("cmd.media.openSubtitles", "Open subtitles…"),
+    ("cmd.media.subsEarlier", "Subtitles 0.1 s earlier"),
+    ("cmd.media.subsLater", "Subtitles 0.1 s later"),
+    ("cmd.media.prevChapter", "Previous chapter"),
+    ("cmd.media.nextChapter", "Next chapter"),
+    ("subs.title", "Subtitles"),
+    ("subs.off", "Off"),
+    ("subs.open", "Open a file…"),
+    ("subs.none", "No subtitles. Drop a subtitle file onto the window"),
+    ("subs.noVideo", "Open the video first, then drop the subtitles onto it"),
+    ("subs.failed", "Couldn't read the subtitles {0}"),
+    ("subs.shift", "Subtitles: {0} s"),
+    ("subs.resetShift", "Reset the shift ({0} s)"),
+    ("tracks.menu", "Subtitles and sound…"),
+    ("tracks.audio", "Audio track"),
+    ("tracks.number", "Track {0}"),
+    ("chapters.menu", "Chapters…"),
+    ("chapters.title", "Chapters"),
+    ("chapters.number", "Chapter {0}"),
+    ("chapters.none", "This file has no chapters"),
     ("cmd.media.export", "Export…"),
     ("cmd.app.settings", "Settings"),
     ("cmd.app.keybindings", "Keyboard shortcuts"),
@@ -1025,6 +1050,26 @@ static RU: &[(&str, &str)] = &[
     ("cmd.media.loop", "Повтор"),
     ("cmd.media.cycleAudio", "Следующая звуковая дорожка"),
     ("cmd.media.cycleSubtitle", "Следующие субтитры"),
+    ("cmd.media.openSubtitles", "Открыть субтитры…"),
+    ("cmd.media.subsEarlier", "Субтитры раньше на 0,1 с"),
+    ("cmd.media.subsLater", "Субтитры позже на 0,1 с"),
+    ("cmd.media.prevChapter", "Предыдущая глава"),
+    ("cmd.media.nextChapter", "Следующая глава"),
+    ("subs.title", "Субтитры"),
+    ("subs.off", "Выключены"),
+    ("subs.open", "Открыть файл…"),
+    ("subs.none", "Субтитров нет. Перетащите файл с ними в окно"),
+    ("subs.noVideo", "Сначала откройте видео, затем перетащите на него субтитры"),
+    ("subs.failed", "Не удалось прочитать субтитры {0}"),
+    ("subs.shift", "Субтитры: {0} с"),
+    ("subs.resetShift", "Убрать сдвиг ({0} с)"),
+    ("tracks.menu", "Субтитры и звук…"),
+    ("tracks.audio", "Звуковая дорожка"),
+    ("tracks.number", "Дорожка {0}"),
+    ("chapters.menu", "Главы…"),
+    ("chapters.title", "Главы"),
+    ("chapters.number", "Глава {0}"),
+    ("chapters.none", "В этом файле нет глав"),
     ("cmd.media.export", "Экспорт…"),
     ("cmd.app.settings", "Настройки"),
     ("cmd.app.keybindings", "Сочетания клавиш"),

@@ -5,6 +5,7 @@ use crate::commands::Command;
 use crate::config::{ReadingLayout as RL, ThemePref};
 use crate::edit::{EditMode, EditOp};
 use crate::geom::{Rect, vec2};
+use crate::media::tracks::{TrackKind, chapter_step, next_track};
 use crate::i18n::{t, tf};
 use crate::media::folder::{SortKey, SortMode};
 use crate::media::loader::{Msg, PRIO_CURRENT};
@@ -791,18 +792,63 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         CycleAudio => {
             let w = app.windows.get_mut(&wid).unwrap();
             if let Some(m) = w.tab().media() {
-                m.player.cycle("aid");
-                let n = m.player.handle.get_str("current-tracks/audio/title").or_else(|| m.player.handle.get_str("aid")).unwrap_or_default();
-                w.toast_keyed(tf("toast.audioTrack", &[&n]), false, Some("track"));
+                let st = m.player.snapshot();
+                if let Some(tr) = next_track(&st.tracks, TrackKind::Audio) {
+                    m.player.select_track(TrackKind::Audio, Some(tr.id));
+                    w.toast_keyed(tf("toast.audioTrack", &[&tr.label()]), false, Some("track"));
+                }
             }
         }
         CycleSubtitle => {
             let w = app.windows.get_mut(&wid).unwrap();
             if let Some(m) = w.tab().media() {
-                m.player.cycle("sid");
-                let n = m.player.handle.get_str("sid").unwrap_or_default();
-                w.toast_keyed(tf("toast.subtitle", &[&n]), false, Some("track"));
+                if m.kind != crate::media::MediaKind::Video {
+                    return;
+                }
+                let st = m.player.snapshot();
+                if !st.tracks.iter().any(|t| t.kind == TrackKind::Subtitles) {
+                    w.toast_keyed(t("subs.none"), false, Some("track"));
+                    return;
+                }
+                let tr = next_track(&st.tracks, TrackKind::Subtitles);
+                m.player.select_track(TrackKind::Subtitles, tr.map(|t| t.id));
+                w.toast_keyed(tf("toast.subtitle", &[&tr.map_or(t("subs.off").to_string(), |t| t.label())]), false, Some("track"));
             }
+        }
+        OpenSubtitles => {
+            let Some(p) = app.windows[&wid].tab().path.clone().filter(|_| app.windows[&wid].tab().media().is_some_and(|m| m.kind == crate::media::MediaKind::Video)) else { return };
+            let mut dlg = rfd::FileDialog::new().set_title(t("subs.open")).add_filter(t("subs.title"), crate::media::tracks::SUBTITLE_EXTS);
+            if let Some(d) = p.parent() {
+                dlg = dlg.set_directory(d);
+            }
+            if let Some(files) = dlg.pick_files() {
+                app.open_paths(wid, files, OpenTarget::Replace);
+            }
+        }
+        SubsEarlier | SubsLater => {
+            let w = app.windows.get_mut(&wid).unwrap();
+            let Some(m) = w.tab().media().filter(|m| m.kind == crate::media::MediaKind::Video) else { return };
+            let st = m.player.snapshot();
+            if !st.tracks.iter().any(|t| t.kind == TrackKind::Subtitles && t.selected) {
+                w.toast_keyed(t("subs.none"), false, Some("track"));
+                return;
+            }
+            let d = ((st.sub_delay * 10.0).round() + if c == SubsLater { 1.0 } else { -1.0 }) / 10.0;
+            m.player.set_sub_delay(d);
+            media_toast(app, wid, "track", tf("subs.shift", &[&crate::i18n::decimal(format!("{d:+.1}"))]));
+        }
+        PrevChapter | NextChapter => {
+            let w = app.windows.get_mut(&wid).unwrap();
+            let Some(m) = w.tab().media() else { return };
+            let st = m.player.snapshot();
+            let text = if st.chapters.is_empty() {
+                t("chapters.none").to_string()
+            } else {
+                let Some(i) = chapter_step(&st.chapters, st.time, c == NextChapter) else { return };
+                m.player.seek_abs(st.chapters[i].time, true);
+                st.chapters[i].label(i)
+            };
+            media_toast(app, wid, "chapter", text);
         }
         Export => {
             let w = app.windows.get_mut(&wid).unwrap();

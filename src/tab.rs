@@ -43,7 +43,9 @@ pub struct MediaContent {
     pub shared: bool,
     pub kind: MediaKind,
     pub scrub: Option<f64>,
-    pub hover_time: Option<f64>,
+    /// Frames shown over the timeline, and the last one.
+    pub peek: Option<crate::media::peek::Peek>,
+    pub peeked: Option<Arc<crate::gfx::GpuTexture>>,
     /// When the note "playback went on from ..." appeared.
     pub resume_note: Option<Instant>,
 }

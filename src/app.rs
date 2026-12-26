@@ -346,6 +346,41 @@ impl App {
 
     /// Open paths (files, folders) according to `target`.
     pub fn open_paths(&mut self, wid: WindowId, paths: Vec<PathBuf>, target: OpenTarget) {
+        let (subs, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| crate::media::tracks::is_subtitles(p));
+        if !media.is_empty() {
+            self.open_media(wid, media, target);
+        }
+        if !subs.is_empty() {
+            self.add_subtitles(wid, subs, target);
+        }
+    }
+
+    /// Subtitles go to the video in the active tab, or open the one next to
+    /// them.
+    fn add_subtitles(&mut self, wid: WindowId, subs: Vec<PathBuf>, target: OpenTarget) {
+        let video = |app: &App| app.windows.get(&wid).and_then(|w| w.tab().media()).is_some_and(|m| m.kind == MediaKind::Video);
+        if !video(self) {
+            if let Some(v) = crate::media::tracks::video_of(&subs[0]) {
+                self.open_media(wid, vec![v], target);
+            }
+        }
+        let found = video(self);
+        let Some(w) = self.windows.get_mut(&wid) else { return };
+        let Some(m) = w.tab().media().filter(|_| found) else {
+            w.toast(t("subs.noVideo"), false);
+            w.request_redraw();
+            return;
+        };
+        let name = crate::media::folder::file_name(subs.last().unwrap());
+        let failed = subs.iter().find(|s| m.player.add_subtitles(s).inspect_err(|e| log::warn!("subtitles {}: {e}", s.display())).is_err());
+        match failed.map(|f| crate::media::folder::file_name(f)) {
+            Some(f) => w.toast(tf("subs.failed", &[&f]), true),
+            None => w.toast_keyed(tf("toast.subtitle", &[&name]), false, Some("track")),
+        }
+        w.request_redraw();
+    }
+
+    fn open_media(&mut self, wid: WindowId, paths: Vec<PathBuf>, target: OpenTarget) {
         let paths: Vec<PathBuf> = paths.into_iter().map(|p| std::fs::canonicalize(&p).map(strip_unc).unwrap_or(p)).collect();
         if paths.is_empty() {
             return;
@@ -356,7 +391,7 @@ impl App {
         }
         if target == OpenTarget::Replace {
             let again = paths.clone();
-            if self.keep_edits(wid, move |app, wid| app.open_paths(wid, again, target)) {
+            if self.keep_edits(wid, move |app, wid| app.open_media(wid, again, target)) {
                 return;
             }
         }
@@ -516,7 +551,8 @@ impl App {
                                 shared: false,
                                 kind: k,
                                 scrub: None,
-                                hover_time: None,
+                                peek: None,
+                                peeked: None,
                                 resume_note: None,
                             }));
                         }

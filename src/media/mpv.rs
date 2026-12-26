@@ -38,6 +38,7 @@ pub const RENDER_PARAM_SW_SIZE: c_int = 17;
 pub const RENDER_PARAM_SW_FORMAT: c_int = 18;
 pub const RENDER_PARAM_SW_STRIDE: c_int = 19;
 pub const RENDER_PARAM_SW_POINTER: c_int = 20;
+pub const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 pub const RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
 pub const RENDER_PARAM_D3D11_FBO: c_int = 22;
 pub const RENDER_UPDATE_FRAME: u64 = 1;

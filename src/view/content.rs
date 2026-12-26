@@ -3,22 +3,23 @@
 
 use super::Cx;
 use super::chrome::{kind_icon, spinner};
-use crate::app::OpenTarget;
+use crate::app::{App, OpenTarget};
 use crate::commands::Command;
 use crate::config::{ReadingLayout, WheelAction};
 use crate::edit::{EditMode, EditOp};
 use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::gfx::GpuImage;
-use crate::i18n::t;
+use crate::i18n::{command_name, t, tf};
 use crate::media::MediaKind;
 use crate::media::decode::Stage;
 use crate::media::loader::PRIO_PREFETCH;
+use crate::media::tracks::{TrackKind, chapter_at, chapter_now};
 use crate::tab::{Content, ViewState};
 use crate::ui::{Align, Btn, Icon, Ui, id};
 use crate::window::{Action, Menu, MenuItem, Win};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use winit::window::CursorIcon;
+use winit::window::{CursorIcon, WindowId};
 
 pub fn content(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     if w.compare.is_some() {
@@ -159,7 +160,7 @@ fn welcome(ui: &mut Ui, cx: &mut Cx, _w: &mut Win, r: Rect) {
                 MenuItem::cmd(t("menu.open"), app.keymap.first_key(Command::OpenFile), Some(Icon::Image), Command::OpenFile),
                 MenuItem::cmd(t("ctx.paste"), app.keymap.first_key(Command::Paste), Some(Icon::Copy), Command::Paste),
             ];
-            app.windows.get_mut(&wid).unwrap().menu = Some(Menu { pos, items, opened: Instant::now() });
+            app.windows.get_mut(&wid).unwrap().menu = Some(Menu { pos, items, opened: Instant::now(), scroll: 0.0 });
         });
     }
 }
@@ -243,6 +244,14 @@ pub fn open_context_menu(ui: &Ui, cx: &mut Cx, w: &mut Win) {
             items.push(MenuItem::cmd(t("edit.trim"), k(Command::Crop), Some(Icon::Scissors), Command::Crop));
         }
         items.push(MenuItem::cmd(t("ctx.export"), k(Command::Export), Some(Icon::Save), Command::Export));
+        let st = tab.media().map(|m| (m.kind, m.player.snapshot()));
+        let pos = ui.inp.mouse;
+        if st.as_ref().is_some_and(|(kind, _)| *kind == MediaKind::Video) {
+            items.push(MenuItem::act(t("tracks.menu"), Some(Icon::Subtitles), Action::run(move |app, wid| open_tracks_menu(app, wid, pos))));
+        }
+        if st.is_some_and(|(_, st)| !st.chapters.is_empty()) {
+            items.push(MenuItem::act(t("chapters.menu"), Some(Icon::Chapters), Action::run(move |app, wid| open_chapters_menu(app, wid, pos))));
+        }
         items.push(MenuItem::Separator);
     }
     if has_path {
@@ -267,7 +276,7 @@ pub fn open_context_menu(ui: &Ui, cx: &mut Cx, w: &mut Win) {
         items.push(MenuItem::cmd(t("ctx.delete"), k(Command::Delete), Some(Icon::Trash), Command::Delete));
     }
     items.push(MenuItem::cmd(t("ctx.paste"), k(Command::Paste), None, Command::Paste));
-    w.menu = Some(Menu { pos: ui.inp.mouse, items, opened: Instant::now() });
+    w.menu = Some(Menu { pos: ui.inp.mouse, items, opened: Instant::now(), scroll: 0.0 });
 }
 
 // ------------------------------------------------------------------ images
@@ -967,6 +976,136 @@ fn audio_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect, st: &crate::media
     }
 }
 
+/// Subtitles, their timing, and audio tracks.
+fn open_tracks_menu(app: &mut App, wid: WindowId, pos: Vec2) {
+    let k = |c| app.keymap.first_key(c);
+    let (open, earlier, later) = (k(Command::OpenSubtitles), k(Command::SubsEarlier), k(Command::SubsLater));
+    let Some(w) = app.windows.get_mut(&wid) else { return };
+    let Some(m) = w.tab().media() else { return };
+    let st = m.player.snapshot();
+    let select = |kind, tid| {
+        Action::run(move |app: &mut App, wid| {
+            if let Some(m) = app.windows.get(&wid).and_then(|w| w.tab().media()) {
+                m.player.select_track(kind, tid);
+            }
+        })
+    };
+    let of = |kind| st.tracks.iter().filter(move |t| t.kind == kind);
+    let mut items = vec![MenuItem::Header(t("subs.title").to_string())];
+    if of(TrackKind::Subtitles).next().is_some() {
+        items.push(MenuItem::check(t("subs.off"), !of(TrackKind::Subtitles).any(|t| t.selected), select(TrackKind::Subtitles, None)));
+        items.extend(of(TrackKind::Subtitles).map(|t| MenuItem::check(short(&t.label()), t.selected, select(TrackKind::Subtitles, Some(t.id)))));
+    }
+    items.push(MenuItem::cmd(t("subs.open"), open, Some(Icon::Folder), Command::OpenSubtitles));
+    if of(TrackKind::Subtitles).any(|t| t.selected) {
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::cmd(command_name(Command::SubsEarlier), earlier, None, Command::SubsEarlier));
+        items.push(MenuItem::cmd(command_name(Command::SubsLater), later, None, Command::SubsLater));
+        if st.sub_delay.abs() > 0.01 {
+            let reset = Action::run(|app: &mut App, wid| {
+                if let Some(m) = app.windows.get(&wid).and_then(|w| w.tab().media()) {
+                    m.player.set_sub_delay(0.0);
+                }
+            });
+            items.push(MenuItem::act(tf("subs.resetShift", &[&crate::i18n::decimal(format!("{:+.1}", st.sub_delay))]), None, reset));
+        }
+    }
+    if of(TrackKind::Audio).count() > 1 {
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::Header(t("tracks.audio").to_string()));
+        items.extend(of(TrackKind::Audio).map(|t| MenuItem::check(short(&t.label()), t.selected, select(TrackKind::Audio, Some(t.id)))));
+    }
+    w.menu = Some(Menu { pos, items, opened: Instant::now(), scroll: 0.0 });
+    w.request_redraw();
+}
+
+fn open_chapters_menu(app: &mut App, wid: WindowId, pos: Vec2) {
+    let Some(w) = app.windows.get_mut(&wid) else { return };
+    let Some(m) = w.tab().media() else { return };
+    let st = m.player.snapshot();
+    let now = chapter_now(&st.chapters, st.time);
+    let mut items = vec![MenuItem::Header(t("chapters.title").to_string())];
+    for (i, c) in st.chapters.iter().enumerate() {
+        let at = c.time;
+        let go = Action::run(move |app: &mut App, wid| {
+            if let Some(m) = app.windows.get(&wid).and_then(|w| w.tab().media()) {
+                m.player.seek_abs(at, true);
+            }
+        });
+        let mut item = MenuItem::check(short(&c.label(i)), now == Some(i), go);
+        if let MenuItem::Item { shortcut, .. } = &mut item {
+            *shortcut = crate::media::format_time(at);
+        }
+        items.push(item);
+    }
+    // the chapter that plays is in sight
+    let scroll = now.unwrap_or(0).saturating_sub(5) as f32 * 30.0 * w.scale();
+    w.menu = Some(Menu { pos, items, opened: Instant::now(), scroll });
+    w.request_redraw();
+}
+
+fn short(s: &str) -> String {
+    if s.chars().count() <= 60 { s.to_string() } else { s.chars().take(59).chain(['…']).collect() }
+}
+
+/// The frame and the time under the mouse, over the timeline.
+fn timeline_hint(ui: &mut Ui, cx: &mut Cx, w: &mut Win, tl: Rect, time: f64, chapter: Option<String>) {
+    let scrubbing = ui.inp.down[Btn::Left as usize];
+    let m = w.tab_mut().media_mut();
+    let mut size = None;
+    let mut tex = None;
+    if let Some(m) = m {
+        let st = m.player.snapshot();
+        if m.kind == MediaKind::Video && st.has_video && !st.album_art && st.video_w > 0 && st.video_h > 0 {
+            let max = (ui.sp(208.0) as u32, ui.sp(150.0) as u32);
+            let peek = m.peek.get_or_insert_with(|| crate::media::peek::Peek::new(&m.player.path, cx.loader.sender().1));
+            // while dragging the video itself follows
+            if !scrubbing {
+                peek.ask((time * 20.0).round() / 20.0, max);
+            }
+            if let Some(f) = peek.take() {
+                match &m.peeked {
+                    Some(t) if (t.width, t.height) == (f.w, f.h) => cx.renderer.write_texture(t, &f.px, f.w * 4, 0, 0, f.w, f.h),
+                    _ => m.peeked = Some(cx.renderer.upload_texture(f.w, f.h, &f.px, false)),
+                }
+            }
+            if !scrubbing {
+                size = Some(crate::media::peek::fit((st.video_w, st.video_h), max));
+                tex = m.peeked.clone();
+            }
+        }
+    }
+    let pad = ui.sp(6.0);
+    let l = ui.layout(&crate::media::format_time(time), ui.font(11.5));
+    let limit = size.map_or(ui.sp(260.0), |s| (s.0 as f32).max(ui.sp(150.0)));
+    let c = chapter.map(|c| ui.layout(&c, ui.font(11.5).width(limit)));
+    let text_w = c.as_ref().map_or(l.w, |c| c.w.max(l.w));
+    let (iw, ih) = size.map_or((0.0, 0.0), |s| (s.0 as f32, s.1 as f32));
+    let text_h = l.h + c.as_ref().map_or(0.0, |c| c.h + ui.sp(1.0));
+    let (pw, ph) = (text_w.max(iw) + pad * 2.0, text_h + ui.sp(6.0) + if ih > 0.0 { ih + pad } else { 0.0 });
+    let s = ui.screen();
+    let x = (ui.inp.mouse.x - pw / 2.0).min(s.x1 - pw - 4.0).max(4.0);
+    let r = Rect::from_xywh(x, tl.y0 - ph - ui.sp(2.0), pw, ph).round();
+    ui.layer = crate::ui::LAYER_POPUP;
+    ui.dl.rect(r, Color::BLACK.alpha(0.8), ui.sp(5.0));
+    let mid = r.center().x;
+    let mut y = r.y0 + ui.sp(3.0);
+    if ih > 0.0 {
+        let ir = Rect::from_xywh((mid - iw / 2.0).round(), r.y0 + pad, iw, ih);
+        ui.dl.rect(ir, Color::BLACK, ui.sp(3.0));
+        if let Some(t) = &tex {
+            ui.dl.texture_ex(t, ir, ui.sp(3.0), 1.0, true);
+        }
+        y = ir.y1 + ui.sp(3.0);
+    }
+    if let Some(c) = &c {
+        ui.dl.text_layout(c, vec2(mid - c.w / 2.0, y), Color::WHITE);
+        y += c.h + ui.sp(1.0);
+    }
+    ui.dl.text_layout(&l, vec2(mid - l.w / 2.0, y), Color::WHITE.alpha(if c.is_some() { 0.75 } else { 1.0 }));
+    ui.layer = crate::ui::LAYER_CHROME;
+}
+
 /// Transport controls for video/audio (timeline + buttons).
 pub fn av_controls(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     let th = ui.th.clone();
@@ -993,6 +1132,7 @@ pub fn av_controls(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         let th_now = track_h * (1.0 + grow * 0.6);
         let track = Rect::new(track.x0, cy - th_now / 2.0, track.x1, cy + th_now / 2.0);
         ui.dl.rect(track, fg.alpha(0.2), th_now);
+        let gap = if w.fullscreen { Color::BLACK } else { th.chrome };
         let tab = w.tab_mut();
         // trim region (kept range) and selection
         if let Some((a, b)) = tab.av.trim {
@@ -1004,6 +1144,11 @@ pub fn av_controls(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         let shown_t = tab.media().and_then(|m| m.scrub).unwrap_or(st.time);
         let px = to_x(shown_t);
         ui.dl.rect(Rect::new(track.x0, track.y0, px, track.y1), th.accent, th_now);
+        // a gap where each chapter starts
+        for c in st.chapters.iter().filter(|c| c.time > 0.0 && c.time < dur) {
+            let x = to_x(c.time).round();
+            ui.dl.rect(Rect::new(x - ui.sp(1.0), track.y0 - ui.sp(1.0), x + ui.sp(1.0), track.y1 + ui.sp(1.0)), gap, 0.0);
+        }
         if let Some((a, b)) = tab.av.sel {
             let sr = Rect::new(to_x(a), track.y0 - ui.sp(5.0), to_x(b), track.y1 + ui.sp(5.0));
             ui.dl.rect_border(sr, th.selection, ui.sp(3.0), 1.0, th.accent);
@@ -1016,14 +1161,14 @@ pub fn av_controls(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         // hover time
         if hovered {
             let ht = to_t(ui.inp.mouse.x);
-            let label = crate::media::format_time(ht);
-            let s = ui.font(11.5);
-            let l = ui.layout(&label, s);
-            let lr = Rect::from_xywh(ui.inp.mouse.x - l.w / 2.0 - ui.sp(6.0), tl_r.y0 - l.h - ui.sp(8.0), l.w + ui.sp(12.0), l.h + ui.sp(6.0));
-            ui.layer = crate::ui::LAYER_POPUP;
-            ui.dl.rect(lr, Color::BLACK.alpha(0.75), ui.sp(4.0));
-            ui.dl.text_layout(&l, vec2(lr.x0 + ui.sp(6.0), lr.y0 + ui.sp(3.0)), Color::WHITE);
-            ui.layer = crate::ui::LAYER_CHROME;
+            let chapter = chapter_at(&st.chapters, ht).map(|i| st.chapters[i].label(i));
+            timeline_hint(ui, cx, w, tl_r, ht, chapter);
+        } else if let Some(m) = w.tab_mut().media_mut() {
+            if m.peeked.take().is_some() {
+                if let Some(p) = &m.peek {
+                    p.rest();
+                }
+            }
         }
         let shift = ui.inp.shift();
         let tab = w.tab_mut();
@@ -1132,6 +1277,14 @@ pub fn av_controls(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
             cx.cmd(Command::SaveFrame);
         }
     }
+    let roomy = bar.w() > ui.sp(760.0);
+    if kind == MediaKind::Video && roomy {
+        let r_sub = rb(ui, bs);
+        let on = st.tracks.iter().any(|t| t.kind == TrackKind::Subtitles && t.selected);
+        if ui.icon_button_ex(r_sub, id("av.subs"), Icon::Subtitles, &cx.tip(t("subs.title"), Command::CycleSubtitle), fg, on).clicked {
+            cx.run(move |app, wid| open_tracks_menu(app, wid, vec2(r_sub.x0, r_sub.y0)));
+        }
+    }
     let r_trim = rb(ui, bs);
     let has_sel = w.tab().av.sel.is_some();
     if ui.icon_button_ex(r_trim, id("av.trim"), Icon::Scissors, &cx.tip(t("edit.trim"), Command::Crop), if has_sel { fg } else { dim }, w.tab().av.trim.is_some()).clicked {
@@ -1181,6 +1334,25 @@ pub fn av_controls(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     if st.gain_db.abs() > 0.01 {
         let r_g = rb(ui, ui.sp(54.0));
         ui.text_in(r_g, &format!("{:+.0} dB", st.gain_db), ui.font(12.0), th.accent, Align::Center);
+    }
+    // the chapter that plays
+    if let Some(i) = chapter_now(&st.chapters, st.time).filter(|_| w.tab().av.sel.is_none()) {
+        let free = rb(ui, 0.0).x0 - after_time - ui.sp(8.0);
+        let ics = ui.sp(14.0);
+        if free > ui.sp(90.0) {
+            let l = ui.layout(&st.chapters[i].label(i), ui.font(12.5).width(free - ics - ui.sp(22.0)));
+            let cr = Rect::from_xywh(after_time - ui.sp(8.0), cy - bs / 2.0, l.w + ics + ui.sp(22.0), bs);
+            let resp = ui.interact(cr, id("av.chapter"));
+            if resp.hovered {
+                ui.dl.rect(cr, th.hover, ui.sp(6.0));
+            }
+            ui.icon(Rect::from_xywh(cr.x0 + ui.sp(8.0), cy - ics / 2.0, ics, ics), Icon::Chapters, dim);
+            ui.dl.text_layout(&l, vec2(cr.x0 + ics + ui.sp(14.0), cy - l.h / 2.0), dim);
+            ui.tooltip(&resp, t("chapters.title"));
+            if resp.clicked {
+                cx.run(move |app, wid| open_chapters_menu(app, wid, vec2(cr.x0, cr.y0)));
+            }
+        }
     }
     let _ = (Btn::Left, dim);
 }
