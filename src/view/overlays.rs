@@ -5,7 +5,7 @@ use super::chrome::kind_icon;
 use super::{Cx, modal_card};
 use crate::app::OpenTarget;
 use crate::commands::{Command, Keymap};
-use crate::config::{LangPref, ThemePref, WheelAction};
+use crate::config::{GpuPref, LangPref, ThemePref, WheelAction};
 use crate::edit::EditOp;
 use crate::geom::{Color, Rect, vec2};
 use crate::i18n::{t, tf};
@@ -544,12 +544,28 @@ fn settings(ui: &mut Ui, cx: &mut Cx, area: Rect, scroll: &mut f32) -> bool {
     y += bh + ui.sp(14.0);
     changed |= ui.toggle(full(y), id("set.updates"), &mut c.check_updates, t("settings.updates"));
     y += rh + ui.sp(6.0);
-    let gpu = format!("{}: {}", t("settings.gpu"), cx.renderer.adapter_name);
-    ui.text_in(Rect::from_xywh(x, y, wdt, ui.sp(20.0)), &gpu, ui.font(11.5), th.text_faint, Align::Start);
-    y += ui.sp(30.0);
+    label(ui, y, t("settings.gpu"));
+    let prefs = [GpuPref::Auto, GpuPref::Integrated, GpuPref::Discrete];
+    let opts = [t("settings.gpu.auto"), t("settings.gpu.integrated"), t("settings.gpu.discrete")];
+    let sel = prefs.iter().position(|p| *p == c.gpu).unwrap_or(0);
+    if let Some(i) = ui.segmented(Rect::from_xywh(ctl_x, y + ui.sp(2.0), ctl_w, rh - ui.sp(4.0)), id("set.gpu"), &opts, sel) {
+        c.gpu = prefs[i];
+        changed = true;
+    }
+    y += rh + ui.sp(4.0);
+    let (now, rw) = (format!("{}: {}", t("settings.gpu.now"), cx.renderer.adapter_name), ui.sp(140.0));
+    let restart = c.gpu != cx.renderer.gpu_pref;
+    ui.text_in(Rect::from_xywh(x, y, if restart { wdt - rw - ui.sp(10.0) } else { wdt }, bh), &now, ui.font(11.5), th.text_faint, Align::Start);
+    if restart && ui.button(Rect::from_xywh(x + wdt - rw, y, rw, bh), id("set.restart"), t("update.restart"), true).clicked {
+        cx.actions.push(Action::run(|app, wid| app.restart_asking(wid)));
+    }
+    y += bh + ui.sp(10.0);
     ui.dl.pop_clip();
     let content_h = y + *scroll - body.y0;
-    *scroll = ui.vscrollbar(body.shrink2(ui.sp(4.0), ui.sp(4.0)), id("set.sb"), *scroll, content_h);
+    let s = ui.vscrollbar(body.shrink2(ui.sp(4.0), ui.sp(4.0)), id("set.sb"), *scroll, content_h);
+    // scrolled past the end: draw again in the right place
+    ui.st.wants_redraw |= s != *scroll;
+    *scroll = s;
     if changed {
         cx.config_changed = true;
     }
@@ -702,7 +718,7 @@ fn about(ui: &mut Ui, cx: &mut Cx, area: Rect) -> bool {
         }
         Status::Ready(_) => {
             if ui.button(b, id("about.restart"), t("update.restart"), true).clicked {
-                cx.run(|app, wid| app.restart_updated(wid));
+                cx.run(|app, wid| app.restart_asking(wid));
             }
         }
         Status::Checking => {

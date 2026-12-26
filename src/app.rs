@@ -236,7 +236,7 @@ impl App {
             crate::startup_mark("window");
         }
         let gfx = if first {
-            match Renderer::new(window.clone(), el.owned_display_handle()) {
+            match Renderer::new(window.clone(), el.owned_display_handle(), self.config.gpu) {
                 Ok((r, g)) => {
                     crate::startup_mark("renderer");
                     let mut loader_up = Some(r.up.clone());

@@ -12,6 +12,7 @@ pub use draw::{Adjust, DrawList};
 pub use text::{TextLayout, TextStyle, TextSystem};
 pub use texture::{GpuImage, GpuTexture, PixelFormat, Uploader};
 
+use crate::config::GpuPref;
 use crate::geom::{Color, Rect};
 use draw::{Cmd, ShapeInstance};
 use crate::color::Profile;
@@ -64,6 +65,8 @@ pub struct Renderer {
     image_stride: u64,
     glyph_cache: glyphon::Cache,
     atlas: glyphon::TextAtlas,
+    /// What the graphics card was chosen by.
+    pub gpu_pref: GpuPref,
     pub adapter_name: String,
 }
 
@@ -98,16 +101,20 @@ fn premul_blend() -> Option<wgpu::BlendState> {
 
 impl Renderer {
     /// Create the device using the first window's surface for adapter selection.
-    pub fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> anyhow_lite::Result<(Renderer, WindowGfx)> {
+    pub fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, gpu_pref: GpuPref) -> anyhow_lite::Result<(Renderer, WindowGfx)> {
         // The GPU Windows assigns to the app (the one driving the display, or
-        // the per-app choice in Settings > Graphics) unless LUMEO_GPU says
-        // otherwise. Forcing the discrete GPU on hybrid laptops costs memory
+        // the per-app choice in Settings > Graphics) unless our settings or
+        // LUMEO_GPU say otherwise. Forcing the discrete GPU on hybrid laptops costs memory
         // and power, and copying frames between adapters makes moving the
         // window stutter.
         let power_preference = match std::env::var("LUMEO_GPU").as_deref() {
             Ok("high") => wgpu::PowerPreference::HighPerformance,
             Ok("low") => wgpu::PowerPreference::LowPower,
-            _ => wgpu::PowerPreference::None,
+            _ => match gpu_pref {
+                GpuPref::Auto => wgpu::PowerPreference::None,
+                GpuPref::Integrated => wgpu::PowerPreference::LowPower,
+                GpuPref::Discrete => wgpu::PowerPreference::HighPerformance,
+            },
         };
         // One backend at a time: initialising Vulkan next to DX12 loads a
         // second driver stack for nothing.
@@ -414,6 +421,7 @@ impl Renderer {
             image_stride,
             glyph_cache,
             atlas,
+            gpu_pref,
             adapter_name,
         };
         let wg = r.make_window_gfx(window, surface);

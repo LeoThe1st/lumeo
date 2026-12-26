@@ -691,7 +691,7 @@ pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
                 cx.run(|app, _| app.updates.notice = false);
             }
             if clicked2 {
-                cx.run(|app, wid| app.restart_updated(wid));
+                cx.run(|app, wid| app.restart_asking(wid));
             }
         }
         _ => {}

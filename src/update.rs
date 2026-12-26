@@ -260,8 +260,9 @@ impl App {
         self.test_update();
     }
 
-    /// End, replace the files and start again with the same tabs.
-    pub fn restart_updated(&mut self, wid: WindowId) {
+    /// End, put an update in place if there is one, and start again with the
+    /// same tabs.
+    pub fn restart_asking(&mut self, wid: WindowId) {
         if let Some(w) = self.windows.values_mut().find(|w| w.tabs.iter().any(|t| t.edit.dirty())) {
             let yes = crate::window::Action::run(|app, _| app.restart_now());
             w.open_dialog(crate::window::Overlay::Confirm(crate::window::ConfirmState { text: t("confirm.discard").into(), yes: Some(yes) }));
@@ -295,7 +296,7 @@ impl App {
         let Some(id) = self.target_window() else { return };
         match self.updates.status {
             Status::Found(_) if !self.updates.by_hand => self.get_update(id),
-            Status::Ready(_) => self.restart_updated(id),
+            Status::Ready(_) => self.restart_asking(id),
             _ => {}
         }
     }

@@ -14,6 +14,16 @@ pub enum ThemePref {
     Light,
 }
 
+/// Which graphics card draws the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GpuPref {
+    /// The one Windows assigns to the program.
+    #[default]
+    Auto,
+    Integrated,
+    Discrete,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LangPref {
     #[default]
@@ -81,6 +91,8 @@ pub struct Config {
     pub resume: bool,
     /// Decode and draw videos on the graphics card.
     pub video_gpu: bool,
+    /// Takes effect at the next start.
+    pub gpu: GpuPref,
     /// Look for a new version once a day.
     pub check_updates: bool,
     /// When that was last done (seconds since 1970).
@@ -128,6 +140,7 @@ impl Default for Config {
             pair_raw: true,
             resume: true,
             video_gpu: true,
+            gpu: GpuPref::Auto,
             check_updates: true,
             update_checked: 0,
             update_skipped: String::new(),
