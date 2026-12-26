@@ -36,10 +36,13 @@ def window_of(pid):
     return found[0] if found else None
 
 
-def look(name):
-    """Boxes around the red, green and blue parts of the screen."""
+def look(name, part=None):
+    """Boxes around the red, green and blue parts of the screen, or of a part
+    of it (the desktop has colours of its own)."""
     img = ImageGrab.grab().convert("RGB")
     img.save(os.path.join(out, name + ".png"))
+    if part:
+        img = img.crop(part)
     boxes = {}
     r, g, b = (c.point(lambda v: 255 if v > 200 else 0) for c in img.split())
     nr, ng, nb = (c.point(lambda v: 255 if v < 60 else 0) for c in img.split())
@@ -125,9 +128,9 @@ if red and hwnd:
         time.sleep(0.3)
     for _ in range(10):
         time.sleep(0.5)
-        b = look("timeline-hover")
+        b = look("timeline-hover", (corner.x, corner.y, corner.x + size.right, corner.y + size.bottom))
         # the frame over the timeline is blue, the video is still red
-        preview = bool(b["blue"] and b["red"] and b["blue"][0] > corner.x + size.right / 2)
+        preview = bool(b["blue"] and b["red"] and b["blue"][0] > size.right / 2)
         if preview:
             break
 alive = p.poll() is None
