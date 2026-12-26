@@ -34,7 +34,7 @@ pub fn side_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     let resp = ui.interact(body, id("side.bg"));
     match w.side {
         SidePanel::Info => info_panel(ui, cx, w, body, resp.hovered),
-        SidePanel::Adjust => adjust_panel(ui, cx, w, body),
+        SidePanel::Adjust => adjust_panel(ui, cx, w, body, resp.hovered),
         SidePanel::None => {}
     }
 }
@@ -302,17 +302,35 @@ const SLIDERS: &[SliderDef] = &[
     SliderDef { key: "edit.temperature", min: -1.0, max: 1.0, get: |a| a.temperature, set: |a, v| a.temperature = v, default: 0.0 },
     SliderDef { key: "edit.tint", min: -1.0, max: 1.0, get: |a| a.tint, set: |a, v| a.tint = v, default: 0.0 },
     SliderDef { key: "edit.gamma", min: 0.3, max: 3.0, get: |a| a.gamma, set: |a, v| a.gamma = v, default: 1.0 },
+    SliderDef { key: "edit.sharpness", min: 0.0, max: 1.0, get: |a| a.sharpness, set: |a, v| a.sharpness = v, default: 0.0 },
+    SliderDef { key: "edit.noise", min: 0.0, max: 1.0, get: |a| a.noise, set: |a, v| a.noise = v, default: 0.0 },
 ];
 
-fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
+fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect, hovered: bool) {
     let th = ui.th.clone();
     if w.tab().image().is_none() {
         ui.text_in(r.shrink(ui.sp(16.0)), t("edit.adjustHdrOnly"), ui.font(12.5), th.text_dim, Align::Start);
         return;
     }
     // in a low window the histogram goes next to the curve or behind it
-    let roomy = r.h() > ui.sp(736.0);
+    let roomy = r.h() > ui.sp(777.0);
     let r = if roomy { histogram(ui, cx, w, r) } else { r };
+    // in a very low one everything scrolls
+    let total = ui.sp(if w.tab().is_raw() { 548.0 } else { 532.0 });
+    let scroll_id = id("adj.scroll");
+    let mut scroll = 0.0;
+    let low = total > r.h();
+    let shown = r;
+    if low {
+        scroll = *ui.st.anim.get(&scroll_id).unwrap_or(&0.0);
+        if hovered {
+            scroll -= ui.inp.wheel.y * ui.sp(40.0);
+        }
+        scroll = scroll.clamp(0.0, total - r.h());
+    }
+    let r = Rect::from_xywh(r.x0, r.y0 - scroll, r.w(), r.h().max(total));
+    ui.dl.push_clip(shown);
+    ui.limit = Some(shown);
     let pad = ui.sp(16.0);
     let inner = r.shrink2(pad, 0.0);
     let mut y = r.y0 + ui.sp(6.0);
@@ -320,13 +338,17 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     let (mut adj, curve) = tab.edit.adjust();
     let mut commit = false;
     let mut live = false;
+    let pitch = ui.sp(if roomy { 41.0 } else { 36.0 });
+    // the last two, sharpness and noise, share a row
+    let col = (inner.w() - ui.sp(16.0)) / 2.0;
     for (i, s) in SLIDERS.iter().enumerate() {
-        let label_r = Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(20.0));
+        let pair = (i + 2).checked_sub(SLIDERS.len());
+        let (x, width) = pair.map_or((inner.x0, inner.w()), |c| (inner.x0 + c as f32 * (col + ui.sp(16.0)), col));
+        let label_r = Rect::from_xywh(x, y, width, ui.sp(20.0));
         let mut v = (s.get)(&adj);
         ui.text_in(label_r, t(s.key), ui.font(12.5), th.text_dim, Align::Start);
-        ui.text_in(label_r, &format!("{v:+.2}"), ui.font(12.0), th.text_faint, Align::End);
-        y += ui.sp(17.0);
-        let sr = Rect::from_xywh(inner.x0 + ui.sp(4.0), y, inner.w() - ui.sp(8.0), ui.sp(20.0));
+        ui.text_in(label_r, &if s.min < 0.0 { format!("{v:+.2}") } else { format!("{v:.2}") }, ui.font(12.0), th.text_faint, Align::End);
+        let sr = Rect::from_xywh(x + ui.sp(4.0), y + ui.sp(if roomy { 17.0 } else { 15.0 }), width - ui.sp(8.0), ui.sp(20.0));
         let sid = id(("adj", i));
         let changed = ui.slider(sr, sid, &mut v, s.min, s.max);
         let dragging = ui.st.active == Some(sid);
@@ -344,7 +366,9 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         if dragging {
             live = true;
         }
-        y += ui.sp(24.0);
+        if pair != Some(0) {
+            y += pitch;
+        }
     }
     let tab = w.tab_mut();
     if live && !commit {
@@ -382,8 +406,11 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         }
     }
     curve_editor(ui, cx, w, cr);
+    // too small on screen to tell
+    let tab = w.tab();
+    let unseen = adj.has_detail() && tab.display_size().is_some_and(|(iw, ih)| tab.view.effective(iw, ih, w.content_rect) < 0.7);
     y = cr.y1 + ui.sp(6.0);
-    ui.text_in(Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(18.0)), t("edit.curveHint"), ui.font(11.0), th.text_faint, Align::Start);
+    ui.text_in(Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(18.0)), t(if unseen { "edit.detailHint" } else { "edit.curveHint" }), ui.font(11.0), if unseen { th.accent } else { th.text_faint }, Align::Start);
     if raw {
         y += ui.sp(16.0);
         ui.text_in(Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(18.0)), t("edit.kept"), ui.font(11.0), th.text_faint, Align::Start);
@@ -411,6 +438,15 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     }
     if ui.button(Rect::from_xywh(inner.x0 + bw + ui.sp(8.0), y, bw, bh), id("adj.done"), t("edit.done"), true).clicked {
         w.side = SidePanel::None;
+    }
+    ui.limit = None;
+    ui.dl.pop_clip();
+    if low {
+        let to = ui.vscrollbar(shown, id("adj.sb"), scroll, total);
+        ui.st.anim.insert(scroll_id, to);
+        if to != scroll {
+            ui.st.wants_redraw = true;
+        }
     }
 }
 

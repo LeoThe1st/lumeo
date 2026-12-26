@@ -216,6 +216,8 @@ pub struct Ui<'a> {
     pub now: Instant,
     pub dt: f32,
     screen_rect: Rect,
+    /// Only here does the mouse reach what is registered: for what scrolls.
+    pub limit: Option<Rect>,
 }
 
 pub const LAYER_CONTENT: u8 = 0;
@@ -253,7 +255,7 @@ impl<'a> Ui<'a> {
             st.edit.select_all_on_focus = true;
         }
         ts.begin_frame();
-        Ui { inp, dl, ts, th, st, scale, layer: LAYER_CONTENT, now, dt, screen_rect: screen }
+        Ui { inp, dl, ts, th, st, scale, layer: LAYER_CONTENT, now, dt, screen_rect: screen, limit: None }
     }
 
     /// Finish the frame; draws the tooltip and swaps blocker lists.
@@ -367,7 +369,7 @@ impl<'a> Ui<'a> {
 
     pub fn interact(&mut self, r: Rect, id: Id) -> Response {
         let m = self.inp.mouse;
-        let over = self.inp.mouse_inside && r.contains(m) && !self.is_blocked(m);
+        let over = self.inp.mouse_inside && r.contains(m) && self.limit.is_none_or(|l| l.contains(m)) && !self.is_blocked(m);
         let hovered = over && (self.st.active.is_none() || self.st.active == Some(id));
         let mut resp = Response { id, rect: r, hovered, ..Default::default() };
         if hovered {

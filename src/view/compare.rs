@@ -108,7 +108,11 @@ pub fn compare_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
             if resp.hovered && c.zoom > 1.001 {
                 ui.st.cursor = if resp.dragging { CursorIcon::Grabbing } else { CursorIcon::Grab };
             }
-            let ir = c.place(*size, pane);
+            let mut ir = c.place(*size, pane);
+            // at 100% pixels fall on pixels
+            if (ir.w() - size.x).abs() < 0.05 {
+                ir = Rect::from_xywh(ir.x0.round(), ir.y0.round(), size.x, size.y);
+            }
             if active {
                 c.last = Some((*size, pane));
             }

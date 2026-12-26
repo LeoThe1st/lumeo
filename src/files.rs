@@ -510,11 +510,20 @@ fn export_one(src: &Path, dst: &Path, mark: Mark, set: &JpegSet) -> Result<(), S
     if !ops.is_empty() {
         img = crate::edit::apply_ops(&img, &ops)?;
     }
+    let mut adjust = look.adjust;
     if let Some((w, h)) = fit_side(img.width, img.height, set.side) {
+        // made for the pixels of the full size
+        if adjust.has_detail() {
+            let only = Adjust { sharpness: adjust.sharpness, noise: adjust.noise, ..Default::default() };
+            for f in &mut img.frames {
+                f.px = crate::edit::corrected(&f.px, img.width, &only, &[]);
+            }
+            adjust = adjust.without_detail();
+        }
         img = crate::edit::apply_ops(&img, &[EditOp::Resize { w, h }])?;
     }
     let info = img.info.clone();
-    crate::edit::save_image(SaveJob { image: img.into(), adjust: look.adjust, curve: look.curve, info, quality: set.quality, path: dst.into() })?;
+    crate::edit::save_image(SaveJob { image: img.into(), adjust, curve: look.curve, info, quality: set.quality, path: dst.into() })?;
     if !mark.is_none() {
         if let Err(e) = marks::write(dst, mark) {
             log::warn!("rating {}: {e}", dst.display());

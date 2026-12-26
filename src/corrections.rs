@@ -79,6 +79,7 @@ impl App {
     pub fn edits_changed(&mut self, wid: WindowId) {
         let Some(w) = self.windows.get_mut(&wid) else { return };
         let tab = w.tab_mut();
+        tab.edit.level = None;
         if let Some(p) = tab.path.clone().filter(|p| develop::supported(p) && tab.image().is_some()) {
             let (s, id) = (tab.edit.settings(), tab.id);
             tab.edit.saved_pos = tab.edit.pos;

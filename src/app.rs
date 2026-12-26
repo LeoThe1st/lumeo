@@ -113,6 +113,8 @@ pub struct App {
     pub deferred: Vec<Changes>,
     /// The user has agreed to stop the jobs and quit.
     pub leaving: bool,
+    /// Unsaved edits may be lost: it was asked.
+    pub discard: bool,
     pub search_serial: u64,
     pub new_windows: Vec<(Option<Tab>, Vec<PathBuf>)>,
     pub quit: bool,
@@ -169,6 +171,7 @@ impl App {
             jobs: Vec::new(),
             deferred: Vec::new(),
             leaving: false,
+            discard: false,
             search_serial: 0,
             new_windows: Vec::new(),
             quit: false,
@@ -621,6 +624,41 @@ impl App {
         true
     }
 
+    /// Something is about to close: stop it and ask if that would lose edits.
+    fn ask_unsaved(&mut self) -> bool {
+        let quit = self.quit;
+        let losing = |w: &Win| w.tabs.iter().position(|t| t.edit.dirty());
+        let Some((wid, i)) = self.windows.iter().filter(|(_, w)| quit || w.closing).find_map(|(id, w)| Some((*id, losing(w)?))) else { return false };
+        self.quit = false;
+        for w in self.windows.values_mut().filter(|w| quit || w.closing) {
+            w.closing = false;
+        }
+        let dirty = |w: &Win| w.tabs.iter().filter(|t| t.edit.dirty()).map(|t| t.title()).collect::<Vec<_>>();
+        let mut names: Vec<String> = if quit { self.windows.values().flat_map(dirty).collect() } else { dirty(&self.windows[&wid]) };
+        if names.len() > 5 {
+            let more = names.len() - 4;
+            names.truncate(4);
+            names.push(tf("confirm.more", &[&more.to_string()]));
+        }
+        let yes = Action::run(move |app, wid| {
+            if quit {
+                app.discard = true;
+                app.quit = true;
+            } else if let Some(w) = app.windows.get_mut(&wid) {
+                w.tabs.iter_mut().for_each(|t| t.edit.reset());
+                w.closing = true;
+            }
+        });
+        if self.windows[&wid].active != i {
+            self.switch_tab(wid, i);
+        }
+        let w = self.windows.get_mut(&wid).unwrap();
+        w.open_dialog(Overlay::Confirm(crate::window::ConfirmState { text: format!("{}\n{}", t("confirm.close"), names.join("\n")), yes: Some(yes) }));
+        w.window.focus_window();
+        w.request_redraw();
+        true
+    }
+
     pub fn navigate(&mut self, wid: WindowId, delta: i32, same_type: bool) {
         let wrap = self.config.wrap_navigation;
         if self.keep_edits(wid, move |app, wid| app.navigate(wid, delta, same_type)) {
@@ -785,6 +823,7 @@ impl App {
                 if let Some(w) = self.windows.values_mut().find(|w| w.tabs.iter().any(|t| t.id == tab_id)) {
                     if let Some(tab) = w.tabs.iter_mut().find(|t| t.id == tab_id && t.edit.serial == serial) {
                         tab.edit.busy = false;
+                        tab.edit.level_done = 0.0;
                         tab.edit.hold = false;
                         match result {
                             Ok(d) => {
@@ -1894,9 +1933,13 @@ impl ApplicationHandler<UserEvent> for App {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
             None => el.set_control_flow(ControlFlow::Wait),
         }
+        if !self.discard && self.ask_unsaved() {
+            return;
+        }
         let last = self.quit || self.windows.values().all(|w| w.closing);
         if last && !self.jobs.is_empty() && !self.leaving {
             self.quit = false;
+            self.discard = false;
             for w in self.windows.values_mut() {
                 w.closing = false;
             }

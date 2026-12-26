@@ -97,6 +97,7 @@ commands! {
     PasteAdjust = "edit.pasteAdjust", Image, ["Ctrl+Alt+V"];
     ResetAdjust = "edit.resetAdjust", Image, [];
     CropMode = "edit.cropMode", Image, ["C"];
+    Straighten = "edit.straighten", Image, ["Shift+R"];
     Rate1 = "mark.rate1", Image, ["1"];
     Rate2 = "mark.rate2", Image, ["2"];
     Rate3 = "mark.rate3", Image, ["3"];

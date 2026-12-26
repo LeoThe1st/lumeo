@@ -195,7 +195,7 @@ fn copy_image(app: &mut App, wid: WindowId) {
                     None => crate::media::decode::Decoded::new(d.width, d.height, vec![one(px)], d.info.clone(), false),
                 };
                 let (w0, h0) = (part.width, part.height);
-                let mut rgba = Arc::unwrap_or_clone(crate::edit::corrected(&part.frames[0].px, &adj, &curve).rgba8());
+                let mut rgba = Arc::unwrap_or_clone(crate::edit::corrected(&part.frames[0].px, w0, &adj, &curve).rgba8());
                 // the clipboard carries no profile: others expect sRGB
                 if let Some(c) = &d.info.color {
                     crate::color::to_srgb(c, &mut rgba);
@@ -292,6 +292,11 @@ fn speed_step(cur: f64, up: bool) -> f64 {
 }
 
 pub fn exec(app: &mut App, wid: WindowId, c: Command) {
+    // the photo is shown without its angle now: not to be saved like that
+    if matches!(c, Save | SaveAs | CopyImage | Crop | CropMode | SelectAll) && app.windows.get(&wid).is_some_and(|w| w.tab().edit.level.is_some()) {
+        app.toast(wid, t("level.first"), false);
+        return;
+    }
     if !app.windows.contains_key(&wid) {
         return;
     }
@@ -635,6 +640,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
                 w.toast(t("edit.cropHint"), false);
             }
         }
+        Straighten => app.toggle_level(wid),
         Rate1 => app.mark_selected(wid, Change::Rating(1)),
         Rate2 => app.mark_selected(wid, Change::Rating(2)),
         Rate3 => app.mark_selected(wid, Change::Rating(3)),
@@ -900,6 +906,8 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
                 w.menu = None;
             } else if !w.overlay.is_none() {
                 w.overlay = Overlay::None;
+            } else if w.tab().edit.level.is_some() {
+                app.toggle_level(wid);
             } else if w.tab().edit.mode != EditMode::None || w.tab().edit.selection.is_some() || w.tab().av.sel.is_some() {
                 let tab = w.tab_mut();
                 tab.edit.mode = EditMode::None;

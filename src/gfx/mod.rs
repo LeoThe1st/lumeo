@@ -39,6 +39,7 @@ struct ImageUniform {
     misc: [f32; 4],
     adj: [f32; 4],
     adj2: [f32; 4],
+    detail: [f32; 4],
     curve: [f32; 256],
 }
 
@@ -619,9 +620,13 @@ impl Renderer {
                     flags |= 1;
                 }
                 let adj = d.adjust.unwrap_or_default();
-                if d.adjust.is_some_and(|a| !a.is_identity()) {
+                if !adj.without_detail().is_identity() {
                     flags |= 2;
                 }
+                if adj.has_detail() {
+                    flags |= 32;
+                }
+                let (rl, rc) = crate::detail::ranges(adj.noise);
                 let mut curve = [0f32; 256];
                 if let Some(c) = &d.curve {
                     flags |= 4;
@@ -643,6 +648,7 @@ impl Renderer {
                     misc: [d.radius, d.opacity, flags as f32, 0.0],
                     adj: [adj.exposure, adj.contrast, adj.saturation, adj.gamma],
                     adj2: [adj.temperature, adj.tint, adj.highlights, adj.shadows],
+                    detail: [adj.sharpness, adj.noise, rl, rc],
                     curve,
                 };
                 let b = bytemuck::bytes_of(&u);

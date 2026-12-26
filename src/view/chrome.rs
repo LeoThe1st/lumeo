@@ -484,12 +484,17 @@ pub fn bottom_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         if ui.icon_button_ex(btn(2.0, cx1), id("bb.crop"), Icon::Crop, &cx.tip(t("ctx.crop"), Command::CropMode), th.text, crop_on).clicked {
             cx.cmd(Command::CropMode);
         }
+        let level_on = w.tab().edit.level.is_some();
+        let tip = cx.tip(&crate::i18n::command_name(Command::Straighten), Command::Straighten);
+        if ui.icon_button_ex(btn(3.0, cx1), id("bb.level"), Icon::Level, &tip, th.text, level_on).clicked {
+            cx.cmd(Command::Straighten);
+        }
         let adj_on = w.side == crate::window::SidePanel::Adjust;
-        if ui.icon_button_ex(btn(3.0, cx1), id("bb.adjust"), Icon::Sliders, &cx.tip(t("tip.edit"), Command::Adjust), th.text, adj_on).clicked {
+        if ui.icon_button_ex(btn(4.0, cx1), id("bb.adjust"), Icon::Sliders, &cx.tip(t("tip.edit"), Command::Adjust), th.text, adj_on).clicked {
             cx.cmd(Command::Adjust);
         }
         if w.tab().edit.dirty() {
-            if ui.icon_button_ex(btn(4.0, cx1), id("bb.save"), Icon::Save, &cx.tip(t("edit.save"), Command::Save), th.accent, false).clicked {
+            if ui.icon_button_ex(btn(5.0, cx1), id("bb.save"), Icon::Save, &cx.tip(t("edit.save"), Command::Save), th.accent, false).clicked {
                 cx.cmd(Command::Save);
             }
         }

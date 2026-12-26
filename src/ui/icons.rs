@@ -11,6 +11,7 @@ pub enum Icon {
     Maximize,
     Restore,
     Plus,
+    Minus,
     More,
     Menu,
     ChevronLeft,
@@ -36,6 +37,7 @@ pub enum Icon {
     FlipH,
     FlipV,
     Crop,
+    Level,
     Undo,
     Redo,
     Save,
@@ -132,6 +134,7 @@ pub fn draw_icon(dl: &mut DrawList, icon: Icon, rect: Rect, color: Color) {
             outline(dl, r(3.5, 5.5, 10.5, 12.5), 1.2 * s);
             dl.polyline(&[p(5.5, 3.5), p(12.5, 3.5), p(12.5, 10.5)], lw * 0.85, color);
         }
+        Icon::Minus => dl.line(p(3.0, 8.0), p(13.0, 8.0), lw, color),
         Icon::Plus => {
             dl.line(p(8.0, 3.0), p(8.0, 13.0), lw, color);
             dl.line(p(3.0, 8.0), p(13.0, 8.0), lw, color);
@@ -256,6 +259,11 @@ pub fn draw_icon(dl: &mut DrawList, icon: Icon, rect: Rect, color: Color) {
         Icon::Crop => {
             dl.polyline(&[p(4.5, 1.5), p(4.5, 11.5), p(14.5, 11.5)], lw, color);
             dl.polyline(&[p(1.5, 4.5), p(11.5, 4.5), p(11.5, 14.5)], lw, color);
+        }
+        Icon::Level => {
+            dl.line(p(1.5, 10.6), p(14.5, 6.4), lw, color);
+            dl.line(p(1.5, 13.5), p(14.5, 13.5), lw, color.alpha(0.6));
+            dl.circle(p(6.0, 4.0), 1.7 * s, color);
         }
         Icon::Save => {
             dl.polyline(&[p(2.5, 2.5), p(11.0, 2.5), p(13.5, 5.0), p(13.5, 13.5), p(2.5, 13.5), p(2.5, 2.5)], lw, color);

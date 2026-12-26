@@ -92,8 +92,10 @@ impl ViewState {
         let z = self.effective(img_w, img_h, vp);
         let c = if self.fit { vec2(img_w / 2.0, img_h / 2.0) } else { self.center };
         let vc = vp.center();
-        let x0 = vc.x - c.x * z;
-        let y0 = vc.y - c.y * z;
+        // at 100% pixels fall on pixels: half a pixel off, the photo looks soft
+        let snap = |v: f32| if z >= 1.0 && z.fract() == 0.0 { v.round() } else { v };
+        let x0 = snap(vc.x - c.x * z);
+        let y0 = snap(vc.y - c.y * z);
         Rect::new(x0, y0, x0 + img_w * z, y0 + img_h * z)
     }
 

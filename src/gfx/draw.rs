@@ -27,6 +27,9 @@ pub struct Adjust {
     pub tint: f32,
     pub highlights: f32,
     pub shadows: f32,
+    pub sharpness: f32,
+    /// Noise reduction.
+    pub noise: f32,
 }
 
 impl Default for Adjust {
@@ -40,6 +43,8 @@ impl Default for Adjust {
             tint: 0.0,
             highlights: 0.0,
             shadows: 0.0,
+            sharpness: 0.0,
+            noise: 0.0,
         }
     }
 }
@@ -47,6 +52,15 @@ impl Default for Adjust {
 impl Adjust {
     pub fn is_identity(&self) -> bool {
         *self == Adjust::default()
+    }
+
+    pub fn has_detail(&self) -> bool {
+        self.sharpness > 0.0 || self.noise > 0.0
+    }
+
+    /// Tone and colour only.
+    pub fn without_detail(self) -> Adjust {
+        Adjust { sharpness: 0.0, noise: 0.0, ..self }
     }
 }
 

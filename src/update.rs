@@ -285,6 +285,8 @@ impl App {
         });
         crate::install::Session { windows: list.collect() }.save();
         self.restart = true;
+        // asked before
+        self.discard = true;
         self.quit = true;
     }
 

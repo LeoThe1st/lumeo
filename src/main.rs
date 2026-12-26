@@ -8,6 +8,7 @@ mod color;
 mod commands;
 mod config;
 mod corrections;
+mod detail;
 mod edit;
 mod exec;
 mod files;

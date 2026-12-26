@@ -4,6 +4,7 @@ pub mod chrome;
 pub mod compare;
 pub mod content;
 pub mod files;
+pub mod level;
 pub mod marks;
 pub mod overlays;
 pub mod palette;

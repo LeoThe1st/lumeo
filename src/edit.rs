@@ -18,6 +18,9 @@ pub enum EditOp {
     Resize { w: u32, h: u32 },
     /// Free rotation in degrees, canvas expanded.
     FreeRotate(f32),
+    /// Turned by some degrees and cropped to the largest part of the same
+    /// shape without empty corners. One right after another takes its place.
+    Straighten(f32),
     /// Tone/colour state (the latest one wins).
     Adjust(Adjust, Vec<(f32, f32)>),
 }
@@ -57,6 +60,11 @@ pub struct EditState {
     pub applied: Vec<EditOp>,
     pub busy: bool,
     pub free_rotate_drag: Option<f32>,
+    /// The angle while straightening, the line being drawn (on screen), and
+    /// the angle that is on its way after that.
+    pub level: Option<f32>,
+    pub level_line: Option<(crate::geom::Vec2, crate::geom::Vec2)>,
+    pub level_done: f32,
     pub resize_w: String,
     pub resize_h: String,
     pub resize_keep: bool,
@@ -107,7 +115,35 @@ impl EditState {
     }
 
     pub fn geometric(&self) -> Vec<EditOp> {
-        self.active().iter().filter(|o| o.is_geometric()).cloned().collect()
+        let mut out = self.all_geometric();
+        if self.level.is_some() && matches!(out.last(), Some(EditOp::Straighten(_))) {
+            out.pop();
+        }
+        out
+    }
+
+    fn all_geometric(&self) -> Vec<EditOp> {
+        let mut out: Vec<EditOp> = Vec::new();
+        for op in self.active().iter().filter(|o| o.is_geometric()) {
+            if let EditOp::Straighten(deg) = op {
+                if matches!(out.last(), Some(EditOp::Straighten(_))) {
+                    out.pop();
+                }
+                if *deg == 0.0 {
+                    continue;
+                }
+            }
+            out.push(op.clone());
+        }
+        out
+    }
+
+    /// The angle that straightening starts from.
+    pub fn level_was(&self) -> f32 {
+        match self.all_geometric().last() {
+            Some(EditOp::Straighten(deg)) => *deg,
+            _ => 0.0,
+        }
     }
 
     pub fn adjust(&self) -> (Adjust, Vec<(f32, f32)>) {
@@ -137,7 +173,7 @@ impl EditState {
     /// What is kept with a RAW file.
     pub fn settings(&self) -> Settings {
         let mut ops: Vec<EditOp> = Vec::new();
-        for op in self.geometric() {
+        for op in self.all_geometric() {
             match (ops.last_mut(), &op) {
                 (Some(EditOp::Rotate(a)), EditOp::Rotate(b)) => {
                     *a = (*a + b).rem_euclid(4);
@@ -394,6 +430,79 @@ where
     out
 }
 
+/// Straightening goes no further than this.
+pub const LEVEL_MAX: f32 = 45.0;
+
+/// How much smaller the largest upright part of the same shape is in a picture
+/// turned by `deg`.
+pub fn level_scale(w: f32, h: f32, deg: f32) -> f32 {
+    let (s, c) = deg.to_radians().sin_cos();
+    let (s, c) = (s.abs(), c.abs());
+    (w / (w * c + h * s)).min(h / (w * s + h * c))
+}
+
+fn level_size(w: u32, h: u32, deg: f32) -> (u32, u32) {
+    let k = level_scale(w as f32, h as f32, deg);
+    let f = |v: u32| ((v as f32 * k).floor() as u32).max(1);
+    (f(w), f(h))
+}
+
+/// Weights of the four pixels around a place `t` after the second one
+/// (Catmull-Rom).
+fn cubic(t: f32) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t);
+    [-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3]
+}
+
+fn straighten<T: Channel>(img: &Buffer<T>, deg: f32) -> Buffer<T>
+where
+    Rgba<T>: image::Pixel<Subpixel = T>,
+{
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let (nw, nh) = level_size(img.width(), img.height(), deg);
+    let (s, c) = deg.to_radians().sin_cos();
+    let src = img.as_raw();
+    let mut out = vec![T::from_unit(0.0); nw as usize * nh as usize * 4];
+    let line = nw as usize * 4;
+    let rows = (nh as usize).div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()) * 2);
+    std::thread::scope(|sc| {
+        for (i, part) in out.chunks_mut(rows * line).enumerate() {
+            sc.spawn(move || {
+                for (r, row) in part.chunks_exact_mut(line).enumerate() {
+                    let dy = (i * rows + r) as f32 + 0.5 - nh as f32 / 2.0;
+                    for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                        let dx = x as f32 + 0.5 - nw as f32 / 2.0;
+                        let sx = c * dx + s * dy + w as f32 / 2.0 - 0.5;
+                        let sy = -s * dx + c * dy + h as f32 / 2.0 - 0.5;
+                        let (x0, y0) = (sx.floor(), sy.floor());
+                        let (wx, wy) = (cubic(sx - x0), cubic(sy - y0));
+                        let mut acc = [0f32; 4];
+                        for (j, wy) in wy.iter().enumerate() {
+                            let yi = (y0 as i64 + j as i64 - 1).clamp(0, h - 1);
+                            for (k, wx) in wx.iter().enumerate() {
+                                let xi = (x0 as i64 + k as i64 - 1).clamp(0, w - 1);
+                                let p = &src[((yi * w + xi) * 4) as usize..][..4];
+                                let al = p[3].to_unit() * wx * wy;
+                                for q in 0..3 {
+                                    acc[q] += p[q].to_unit() * al;
+                                }
+                                acc[3] += al;
+                            }
+                        }
+                        if acc[3] > 0.0 {
+                            for q in 0..3 {
+                                px[q] = T::from_unit((acc[q] / acc[3]).clamp(0.0, 1.0));
+                            }
+                            px[3] = T::from_unit(acc[3].min(1.0));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Buffer::from_raw(nw, nh, out).unwrap()
+}
+
 fn apply_op<T: Channel>(img: Buffer<T>, op: &EditOp) -> Buffer<T>
 where
     Rgba<T>: image::Pixel<Subpixel = T>,
@@ -417,6 +526,7 @@ where
         }
         EditOp::Resize { w, h } => imageops::resize(&img, (*w).max(1), (*h).max(1), imageops::FilterType::Lanczos3),
         EditOp::FreeRotate(deg) => rotate_free(&img, *deg),
+        EditOp::Straighten(deg) => straighten(&img, *deg),
         EditOp::Adjust(..) => img,
     }
 }
@@ -460,6 +570,7 @@ pub fn size_after(mut w: u32, mut h: u32, ops: &[EditOp]) -> (u32, u32) {
                 w = *rw;
                 h = *rh;
             }
+            EditOp::Straighten(deg) => (w, h) = level_size(w, h, *deg),
             EditOp::FreeRotate(deg) => {
                 let a = deg.to_radians();
                 let (s, c) = (a.sin().abs(), a.cos().abs());
@@ -547,23 +658,23 @@ pub fn keeps_depth(ext: &str) -> bool {
     matches!(ext, "png" | "tif" | "tiff")
 }
 
-/// `px` with the colour correction applied.
-pub fn corrected(px: &Pixels, a: &Adjust, curve: &[(f32, f32)]) -> Pixels {
+/// `px` (`w` pixels wide) with the correction applied.
+pub fn corrected(px: &Pixels, w: u32, a: &Adjust, curve: &[(f32, f32)]) -> Pixels {
+    fn one<T: Channel>(v: &[T], w: u32, a: &Adjust, lut: Option<&[f32; 256]>) -> Arc<Vec<T>> {
+        let mut v = if a.has_detail() { crate::detail::apply(v, w as usize, a.sharpness, a.noise) } else { v.to_vec() };
+        let a = a.without_detail();
+        if !a.is_identity() || lut.is_some() {
+            apply_adjust(&mut v, &a, lut);
+        }
+        Arc::new(v)
+    }
     let lut = (!curve_is_identity(curve)).then(|| curve_lut(curve));
     if a.is_identity() && lut.is_none() {
         return px.clone();
     }
     match px {
-        Pixels::U8(v) => {
-            let mut v = (**v).clone();
-            apply_adjust(&mut v, a, lut.as_ref());
-            Pixels::U8(Arc::new(v))
-        }
-        Pixels::U16(v) => {
-            let mut v = (**v).clone();
-            apply_adjust(&mut v, a, lut.as_ref());
-            Pixels::U16(Arc::new(v))
-        }
+        Pixels::U8(v) => Pixels::U8(one(v, w, a, lut.as_ref())),
+        Pixels::U16(v) => Pixels::U16(one(v, w, a, lut.as_ref())),
     }
 }
 
@@ -584,7 +695,7 @@ pub fn encode_image(mut job: SaveJob) -> Result<Vec<u8>, String> {
     let mut frames: Vec<Vec<u8>> = Vec::new();
     for f in &job.image.frames {
         // correct first, then drop to 8 bits if the format needs that
-        let px = corrected(&f.px, &job.adjust, &job.curve);
+        let px = corrected(&f.px, w, &job.adjust, &job.curve);
         // formats that can't carry the profile get sRGB pixels
         let to_srgb = job.info.color.as_ref().filter(|_| !keeps_metadata(&ext));
         match px {
@@ -931,5 +1042,50 @@ mod tests {
         let mut e = vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
         patch_exif_orientation(&mut e);
         assert_eq!(e[18], 1);
+    }
+
+    #[test]
+    fn straightening_leaves_no_empty_corners() {
+        // white above a slanted line, black below; no transparent pixels after
+        let (w, h) = (300u32, 200u32);
+        let slope = 5f32.to_radians().tan();
+        let mut px = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (y as f32) < 100.0 + (x as f32 - 150.0) * slope { 255 } else { 0 };
+                px.extend([v, v, v, 255]);
+            }
+        }
+        let img = Decoded::new(w, h, vec![Frame { px: Pixels::U8(Arc::new(px)), delay_ms: 0 }], ImageInfo::default(), false);
+        let ops = [EditOp::Straighten(-5.0)];
+        let out = apply_ops(&img, &ops).unwrap();
+        assert_eq!((out.width, out.height), size_after(w, h, &ops));
+        assert!(out.width > 240 && (out.width as f32 / out.height as f32 - 1.5).abs() < 0.02);
+        let v = out.frames[0].px.rgba8();
+        assert!(v.chunks(4).all(|p| p[3] == 255));
+        // the line is level now: the same height on the left and on the right
+        let edge = |x: u32| (0..out.height).find(|y| v[((y * out.width + x) * 4) as usize] < 128).unwrap();
+        assert!(edge(5).abs_diff(edge(out.width - 6)) <= 1, "{} {}", edge(5), edge(out.width - 6));
+    }
+
+    #[test]
+    fn straightening_again_starts_over() {
+        let mut e = EditState::default();
+        e.push(EditOp::Rotate(1));
+        e.push(EditOp::Straighten(2.0));
+        e.push(EditOp::Straighten(3.5));
+        assert_eq!((e.geometric(), e.level_was()), (vec![EditOp::Rotate(1), EditOp::Straighten(3.5)], 3.5));
+        // the photo is shown without it while it is being changed, not kept so
+        e.level = Some(3.5);
+        assert_eq!(e.geometric(), [EditOp::Rotate(1)]);
+        assert_eq!(e.settings().ops.len(), 2);
+        e.level = None;
+        e.push(EditOp::Straighten(0.0));
+        assert_eq!((e.geometric(), e.level_was()), (vec![EditOp::Rotate(1)], 0.0));
+        e.undo();
+        assert_eq!(e.level_was(), 3.5);
+        e.push(EditOp::FlipH);
+        e.push(EditOp::Straighten(1.0));
+        assert_eq!(e.geometric().len(), 4);
     }
 }

@@ -209,6 +209,7 @@ pub fn open_context_menu(ui: &Ui, cx: &mut Cx, w: &mut Win) {
         }
         items.push(MenuItem::cmd(t("ctx.rotateLeft"), k(Command::RotateLeft), Some(Icon::RotateLeft), Command::RotateLeft));
         items.push(MenuItem::cmd(t("ctx.rotateRight"), k(Command::RotateRight), Some(Icon::RotateRight), Command::RotateRight));
+        items.push(MenuItem::cmd(crate::i18n::command_name(Command::Straighten), k(Command::Straighten), Some(Icon::Level), Command::Straighten));
         items.push(MenuItem::cmd(crate::i18n::command_name(Command::FlipH), k(Command::FlipH), Some(Icon::FlipH), Command::FlipH));
         items.push(MenuItem::cmd(crate::i18n::command_name(Command::FlipV), k(Command::FlipV), Some(Icon::FlipV), Command::FlipV));
         items.push(MenuItem::cmd(t("edit.resize"), k(Command::Resize), Some(Icon::Resize), Command::Resize));
@@ -300,7 +301,7 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     tab.view.clamp(iw, ih, vp);
     let zoom = tab.view.effective(iw, ih, vp);
     // leafing through with a finger pulls the photo along
-    let swipe = tab.edit.mode != EditMode::Select && tab.edit.selection.is_none() && !tab.view.can_pan(iw, ih, vp);
+    let swipe = tab.edit.mode != EditMode::Select && tab.edit.level.is_none() && tab.edit.selection.is_none() && !tab.view.can_pan(iw, ih, vp);
     let (pulled, turn) = if swipe { ui.touch_swipe(vp) } else { (0.0, None) };
     if let Some(forward) = turn {
         cx.cmd(if forward { Command::Next } else { Command::Prev });
@@ -322,8 +323,17 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     if has_alpha {
         ui.dl.checker(ir.intersect(&vp), ui.sp(8.0), th.checker1, th.checker2, 0.0);
     }
+    // straightening: shown the way it will be, also while that is worked out
+    let level = match tab.edit.level {
+        Some(deg) if !busy => Some(deg),
+        None if busy && tab.edit.level_done != 0.0 => Some(tab.edit.level_done),
+        _ => None,
+    };
+    let leveling = tab.edit.level.is_some();
     if let Some(g) = &img.gpu {
+        ui.dl.push_clip(if level.is_some() { ir.intersect(&vp) } else { vp });
         let (origin, ax, ay) = match free_rot {
+            None if level.is_some() => super::level::turned(ir, level.unwrap()),
             Some(deg) => {
                 let a = deg.to_radians();
                 let (s, c) = a.sin_cos();
@@ -337,6 +347,7 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
         ui.dl.clipping = clipping;
         ui.dl.gpu_image(g, origin, ax, ay, None, nearest, !has_alpha, adjust, curve_lut, 1.0);
         ui.dl.clipping = false;
+        ui.dl.pop_clip();
     }
     if busy || (preview && w.tab().kind == Some(MediaKind::Raw)) {
         // small badge: working / developing RAW
@@ -372,6 +383,10 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     if let Some(p) = ui.touch_pinch(vp) {
         tab.view.pan(p.pan, iw, ih, vp);
         tab.view.zoom_by(p.factor, p.center, iw, ih, vp);
+    }
+    if leveling {
+        super::level::tool(ui, cx, w, vp, ir, &resp);
+        return;
     }
     let img_pt = tab.view.screen_to_image(m, iw, ih, vp);
     // press: decide the gesture
@@ -546,6 +561,9 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
         if ui.button(br, id("sel.crop"), t("ctx.crop"), true).clicked {
             cx.cmd(Command::Crop);
         }
+    }
+    if mode == EditMode::Select && w.tab().edit.selection.is_some() && ui.inp.keys.iter().any(|k| k.named == Some(winit::keyboard::NamedKey::Enter)) {
+        cx.cmd(Command::Crop);
     }
     if let Some(a) = free_rot {
         let label = format!("{a:.1}°");
