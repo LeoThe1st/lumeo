@@ -37,7 +37,7 @@ pub struct Job {
 impl Job {
     /// Changes files that are on screen.
     fn moves(&self) -> bool {
-        matches!(self.what, What::Trash | What::Move | What::Rename)
+        matches!(self.what, What::Trash | What::Move | What::Rename | What::Adjust)
     }
 }
 
@@ -74,7 +74,7 @@ impl App {
     }
 
     /// The selection, or a hint when there is none.
-    fn selection_or_hint(&mut self, wid: WindowId) -> Option<Vec<Photo>> {
+    pub fn selection_or_hint(&mut self, wid: WindowId) -> Option<Vec<Photo>> {
         let list = self.selection(wid);
         if list.is_empty() {
             self.toast(wid, t("files.none"), false);
@@ -181,7 +181,7 @@ impl App {
     pub fn start_export(&mut self, wid: WindowId, list: Vec<Photo>, dir: PathBuf, quality: u8, side: Option<u32>, raw: bool) {
         let is_raw = |p: &Path| crate::media::kind_of(p) == Some(crate::media::MediaKind::Raw);
         let photos = list.iter().map(|p| {
-            let src = p.pair.as_ref().filter(|b| raw && is_raw(b)).unwrap_or(&p.path);
+            let src = p.pair.as_ref().filter(|b| is_raw(b) && (raw || self.marks.get(b).edits)).unwrap_or(&p.path);
             (src.clone(), self.marks.of(&p.path, p.pair.as_deref()))
         });
         let set = JpegSet { photos: photos.collect(), dir: dir.clone(), quality, side };
@@ -198,7 +198,7 @@ impl App {
         dirty.find(|p| list.iter().any(|x| x.files().any(|f| f == *p))).cloned()
     }
 
-    fn unsaved(&mut self, wid: WindowId, list: &[Photo]) -> bool {
+    pub fn unsaved(&mut self, wid: WindowId, list: &[Photo]) -> bool {
         let Some(p) = self.edited_among(list) else { return false };
         self.toast(wid, tf("files.unsaved", &[&file_name(&p)]), true);
         true
@@ -206,7 +206,7 @@ impl App {
 
     // ------------------------------------------------------------ jobs
 
-    fn start_job<F>(&mut self, wid: WindowId, what: What, list: Vec<Photo>, dir: Option<PathBuf>, work: F)
+    pub fn start_job<F>(&mut self, wid: WindowId, what: What, list: Vec<Photo>, dir: Option<PathBuf>, work: F)
     where
         F: FnOnce(Vec<Photo>, files::Step) -> Report + Send + 'static,
     {
@@ -245,9 +245,9 @@ impl App {
             let turn = if what == What::Export { &EXPORTS } else { &CHANGES };
             let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
             // ratings on their way to these files come first
-            marks::flush(|path, r| {
+            marks::flush(|path, edits, r| {
                 let result = r.map(|_| Entry::from_path(&path));
-                let _ = tx.send(Msg::Marked { path, result });
+                let _ = tx.send(Msg::Marked { path, edits, result });
             });
             let mut last = Instant::now();
             let mut step = |done: usize| {
@@ -302,6 +302,7 @@ impl App {
         } else {
             self.files_gone(&report.gone);
         }
+        self.files_changed(&report.changed);
         for (wid, tab, path) in &job.released {
             // still there, or under a new name
             let Some(i) = self.windows.get(wid).and_then(|w| w.tabs.iter().position(|t| t.id == *tab)) else { continue };
@@ -317,6 +318,7 @@ impl App {
         let touched = report.gone.iter().map(|g| &g.0).chain(new).filter_map(|p| p.parent().map(|d| d.to_path_buf()));
         let mut dirs: HashSet<PathBuf> = touched.collect();
         dirs.extend(job.dir.clone());
+        dirs.extend(report.changed.iter().filter_map(|p| p.parent().map(|d| d.to_path_buf())));
         self.relist(|d| dirs.contains(d));
         for e in &report.failed {
             log::warn!("{:?} {}: {}", job.what, e.0.display(), e.1);
@@ -392,6 +394,37 @@ impl App {
                     tab.edit.reset();
                     self.update_title(wid);
                 }
+            }
+        }
+    }
+
+    /// Files got new contents under the same name.
+    fn files_changed(&mut self, changed: &[PathBuf]) {
+        for p in changed {
+            self.sh().loader.invalidate(p);
+            self.sh().thumbs.invalidate(p);
+            self.pages.remove(p);
+            let entry = Entry::from_path(p);
+            let mut shown = false;
+            for w in self.windows.values_mut() {
+                for s in w.compare.iter_mut().flat_map(|c| &mut c.shots).filter(|s| s.path == *p) {
+                    s.reload();
+                }
+                for tab in &mut w.tabs {
+                    if let Some(e) = &entry {
+                        tab.nav.replace(p, e);
+                    }
+                    if tab.path.as_ref() == Some(p) && tab.image().is_some() {
+                        tab.reload = true;
+                        shown = true;
+                    }
+                }
+                if let (Some(g), Some(e)) = (w.gallery_mut(), &entry) {
+                    g.nav.replace(p, e);
+                }
+            }
+            if shown {
+                self.sh().loader.request_decode(p, Stage::Quick, PRIO_CURRENT);
             }
         }
     }
@@ -504,6 +537,7 @@ pub fn title(w: What) -> &'static str {
         What::Move => "job.move",
         What::Rename => "job.rename",
         What::Export => "job.export",
+        What::Adjust => "job.adjust",
     }
 }
 
@@ -517,6 +551,7 @@ fn summary(job: &Job, r: &Report) -> (String, bool) {
         What::Move => tf("files.moved", &[&n, &folder]),
         What::Rename => tf("files.renamed", &[&n]),
         What::Export => tf("files.exported", &[&n, &folder]),
+        What::Adjust => tf("files.adjusted", &[&n]),
     };
     if r.numbered > 0 {
         text += &format!("\n{}", tf("files.numbered", &[&r.numbered.to_string()]));

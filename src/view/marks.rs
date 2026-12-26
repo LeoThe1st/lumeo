@@ -85,6 +85,11 @@ pub fn badges(ui: &mut Ui, r: Rect, m: Mark, pair: bool, size: f32) {
         let (icon, col) = if m.pick > 0 { (Icon::Flag, GREEN) } else { (Icon::FlagX, RED) };
         ui.icon(Rect::from_center(b.center(), s, s), icon, col);
     }
+    if m.edits {
+        let b = Rect::from_xywh(r.x1 - s - pad * 3.0, r.y1 - s - pad * 2.0, s + pad * 2.0, s + pad);
+        ui.dl.rect(b, back, ui.sp(3.0));
+        ui.icon(Rect::from_center(b.center(), s, s), Icon::Sliders, Color::WHITE);
+    }
     if pair {
         let l = ui.layout("RAW+J", ui.font(size * 0.85).bold());
         let b = Rect::from_xywh(r.x1 - l.w - pad * 3.0, r.y0 + pad, l.w + pad * 2.0, l.h + pad);

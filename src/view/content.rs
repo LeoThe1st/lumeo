@@ -59,7 +59,13 @@ pub fn content(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
             }
             background_interact(ui, cx, w, r);
         }
-        Content::Image(_) => image_view(ui, cx, w, r),
+        Content::Image(_) => {
+            image_view(ui, cx, w, r);
+            let tab = w.tab_mut();
+            if let Some((iw, ih)) = tab.display_size().filter(|_| !tab.loupe_due) {
+                tab.track_loupe(iw, ih, r);
+            }
+        }
         Content::Media(_) => media_view(ui, cx, w, r),
     }
     if w.tab().view != view {
@@ -206,6 +212,15 @@ pub fn open_context_menu(ui: &Ui, cx: &mut Cx, w: &mut Win) {
         items.push(MenuItem::cmd(crate::i18n::command_name(Command::FlipV), k(Command::FlipV), Some(Icon::FlipV), Command::FlipV));
         items.push(MenuItem::cmd(t("edit.resize"), k(Command::Resize), Some(Icon::Resize), Command::Resize));
         items.push(MenuItem::cmd(t("edit.adjust"), k(Command::Adjust), Some(Icon::Sliders), Command::Adjust));
+        let mut carry = |c| items.push(MenuItem::cmd(crate::i18n::command_name(c), k(c), None, c));
+        let (a, curve) = tab.edit.committed_adjust();
+        let changed = !a.is_identity() || !crate::edit::curve_is_identity(&curve);
+        if changed {
+            carry(Command::CopyAdjust);
+        }
+        if cx.can_paste {
+            carry(Command::PasteAdjust);
+        }
         if tab.edit.dirty() {
             items.push(MenuItem::cmd(t("edit.save"), k(Command::Save), Some(Icon::Save), Command::Save));
         }
@@ -261,7 +276,18 @@ fn image_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, vp: Rect) {
     let th = ui.th.clone();
     let clipping = w.clipping;
     let tab = w.tab_mut();
+    if tab.edit.hold {
+        // the photo as it was shot must not flash up before its crop
+        if tab.load_started.elapsed() > Duration::from_millis(120) {
+            spinner(ui, vp.center(), ui.sp(18.0), th.accent);
+        } else {
+            ui.st.wants_redraw = true;
+        }
+        background_interact(ui, cx, w, vp);
+        return;
+    }
     let Some((iw, ih)) = tab.display_size() else { return };
+    tab.follow_loupe(iw, ih);
     tab.view.clamp(iw, ih, vp);
     let zoom = tab.view.effective(iw, ih, vp);
     // leafing through with a finger pulls the photo along

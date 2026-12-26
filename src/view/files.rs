@@ -315,6 +315,14 @@ pub fn open_selection_menu(app: &mut crate::app::App, wid: winit::window::Window
             items.push(item(Command::Pick, Some(Icon::Flag)));
             items.push(item(Command::Reject, Some(Icon::FlagX)));
             items.push(item(Command::Unflag, None));
+            items.push(MenuItem::Separator);
+            items.push(item(Command::CopyAdjust, Some(Icon::Sliders)));
+            if app.copied.is_some() {
+                items.push(item(Command::PasteAdjust, None));
+            }
+            if list.iter().any(|p| p.files().any(|f| app.marks.get(f).edits)) {
+                items.push(item(Command::ResetAdjust, None));
+            }
         }
         items.push(MenuItem::Separator);
         let all: Vec<PathBuf> = list.iter().flat_map(|p| p.files().cloned()).collect();

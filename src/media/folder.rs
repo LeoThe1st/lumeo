@@ -226,8 +226,9 @@ pub fn list_sorted(dir: &Path, mode: SortMode) -> Listing {
 const PAIR_EXTS: &[&str] = &["jpg", "jpeg", "heic", "heif"];
 
 /// Files of `all` as they are shown: with `pairs`, a RAW file and the JPEG shot
-/// with it are one entry, showing the JPEG or whichever of the two `current` is.
-fn pair_up(all: &[Entry], current: Option<&Path>) -> Vec<Entry> {
+/// with it are one entry, showing whichever of the two `current` is, else the
+/// RAW file if it has corrections (`edited`), else the JPEG.
+fn pair_up(all: &[Entry], current: Option<&Path>, edited: impl Fn(&Path) -> bool) -> Vec<Entry> {
     use std::collections::HashMap;
     let stem = |e: &Entry| e.path.with_extension("").to_string_lossy().to_lowercase();
     // one RAW and one JPEG per name; with more there is no telling who is who
@@ -243,7 +244,8 @@ fn pair_up(all: &[Entry], current: Option<&Path>) -> Vec<Entry> {
     let mut place: HashMap<usize, Option<(usize, usize)>> = HashMap::new();
     for v in names.into_values() {
         if let ([raw], [jpg]) = (v.0.as_slice(), v.1.as_slice()) {
-            let shown = if current == Some(all[*raw].path.as_path()) { (*raw, *jpg) } else { (*jpg, *raw) };
+            let is = |i: usize| current == Some(all[i].path.as_path());
+            let shown = if is(*raw) || !is(*jpg) && edited(&all[*raw].path) { (*raw, *jpg) } else { (*jpg, *raw) };
             // the pair stands where the JPEG is in the list
             place.insert(*jpg, Some(shown));
             place.insert(*raw, None);
@@ -284,7 +286,7 @@ impl Navigator {
     /// Rebuild `entries`. The current file stays in the list even when the
     /// filter hides it, so stepping goes on from where the user is.
     pub fn refresh(&mut self, pairs: bool, marks: &Marks, current: Option<&Path>) {
-        self.entries = if pairs { pair_up(&self.all, current) } else { self.all.clone() };
+        self.entries = if pairs { pair_up(&self.all, current, |p| marks.get(p).edits) } else { self.all.clone() };
         if !self.filter.is_none() {
             let f = self.filter;
             self.entries.retain(|e| (e.kind.is_image() && f.matches(marks.of(&e.path, e.pair.as_deref()))) || Some(e.path.as_path()) == current);
@@ -476,8 +478,8 @@ mod tests {
     fn filter_keeps_the_current_photo() {
         use crate::media::marks::Mark;
         let mut marks = Marks::default();
-        marks.set(Path::new("b.jpg"), Mark { rating: 4, pick: 0 });
-        marks.set(Path::new("c.jpg"), Mark { rating: 2, pick: 1 });
+        marks.set(Path::new("b.jpg"), Mark { rating: 4, pick: 0, edits: false });
+        marks.set(Path::new("c.jpg"), Mark { rating: 2, pick: 1, edits: false });
         let mut n = list(&["a.jpg", "b.jpg", "c.jpg", "d.mp4"]);
         n.filter = Filter { rating: 3, pick: None };
         n.refresh(true, &marks, Some(Path::new("a.jpg")));

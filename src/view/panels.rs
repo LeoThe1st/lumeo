@@ -311,7 +311,7 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
         return;
     }
     // in a low window the histogram goes next to the curve or behind it
-    let roomy = r.h() > ui.sp(680.0);
+    let roomy = r.h() > ui.sp(736.0);
     let r = if roomy { histogram(ui, cx, w, r) } else { r };
     let pad = ui.sp(16.0);
     let inner = r.shrink2(pad, 0.0);
@@ -365,7 +365,9 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     y += ui.sp(6.0);
     ui.text_in(Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(20.0)), t("edit.curve"), ui.font(12.5), th.text_dim, Align::Start);
     y += ui.sp(24.0);
-    let side = inner.w().min(r.y1 - y - ui.sp(96.0)).max(ui.sp(60.0));
+    let raw = w.tab().is_raw();
+    let below = if raw { 150.0 } else { 134.0 };
+    let side = inner.w().min(r.y1 - y - ui.sp(below)).max(ui.sp(60.0));
     let cr = Rect::from_xywh(inner.x0, y, side, side);
     if !roomy {
         refresh_histogram(cx, w);
@@ -382,11 +384,24 @@ fn adjust_panel(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     curve_editor(ui, cx, w, cr);
     y = cr.y1 + ui.sp(6.0);
     ui.text_in(Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(18.0)), t("edit.curveHint"), ui.font(11.0), th.text_faint, Align::Start);
-    y += ui.sp(28.0);
+    if raw {
+        y += ui.sp(16.0);
+        ui.text_in(Rect::from_xywh(inner.x0, y, inner.w(), ui.sp(18.0)), t("edit.kept"), ui.font(11.0), th.text_faint, Align::Start);
+    }
+    y += ui.sp(26.0);
 
     // buttons
     let bw = (inner.w() - ui.sp(8.0)) / 2.0;
     let bh = ui.sp(32.0);
+    for (i, (key, c)) in [("adjust.copy", Command::CopyAdjust), ("adjust.paste", Command::PasteAdjust)].into_iter().enumerate() {
+        let br = Rect::from_xywh(inner.x0 + i as f32 * (bw + ui.sp(8.0)), y, bw, bh);
+        let resp = ui.button(br, id(("adj.carry", i)), t(key), false);
+        ui.tooltip(&resp, &cx.tip(&crate::i18n::command_name(c), c));
+        if resp.clicked {
+            cx.cmd(c);
+        }
+    }
+    y += bh + ui.sp(8.0);
     if ui.button(Rect::from_xywh(inner.x0, y, bw, bh), id("adj.reset"), t("edit.reset"), false).clicked {
         let tab = w.tab_mut();
         let (a, c) = tab.edit.committed_adjust();

@@ -25,6 +25,18 @@ pub struct Thumbs {
 
 static SEQ: AtomicI64 = AtomicI64::new(0);
 
+fn request(path: &Path, loader: &Loader) {
+    let p = path.to_path_buf();
+    let (tx, waker) = loader.sender();
+    let prio = SEQ.fetch_add(1, Ordering::Relaxed);
+    loader.thumb_pool.spawn(prio, move || {
+        let result = crate::platform::shell_thumbnail(&p, THUMB_SIZE).or_else(|| super::decode::decode_thumbnail(&p, THUMB_SIZE).ok());
+        let result = result.map(|r| super::develop::on_thumbnail(&p, r));
+        let _ = tx.send(Msg::Thumb { path: p, result });
+        waker();
+    });
+}
+
 impl Thumbs {
     pub fn new() -> Self {
         Thumbs { map: HashMap::new(), frame: 0, pending_upload: Vec::new() }
@@ -42,20 +54,20 @@ impl Thumbs {
     pub fn get(&mut self, path: &Path, loader: &Loader) -> &ThumbState {
         let frame = self.frame;
         if !self.map.contains_key(path) {
-            let p = path.to_path_buf();
-            let (tx, waker) = loader.sender();
-            let prio = SEQ.fetch_add(1, Ordering::Relaxed);
-            loader.thumb_pool.spawn(prio, move || {
-                let result = crate::platform::shell_thumbnail(&p, THUMB_SIZE)
-                    .or_else(|| super::decode::decode_thumbnail(&p, THUMB_SIZE).ok());
-                let _ = tx.send(Msg::Thumb { path: p, result });
-                waker();
-            });
+            request(path, loader);
             self.map.insert(path.to_path_buf(), (ThumbState::Pending, frame));
         }
         let e = self.map.get_mut(path).unwrap();
         e.1 = frame;
         &e.0
+    }
+
+    /// The photo looks different now: make its thumbnail again, and keep the
+    /// old one on screen until then.
+    pub fn refresh(&mut self, path: &Path, loader: &Loader) {
+        if self.map.contains_key(path) {
+            request(path, loader);
+        }
     }
 
     pub fn deliver(&mut self, path: PathBuf, result: Option<(u32, u32, Vec<u8>)>) {

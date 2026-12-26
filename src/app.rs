@@ -14,7 +14,7 @@ use crate::media::thumbs::Thumbs;
 use crate::media::watch::{Changes, FolderWatcher};
 use crate::platform::Awake;
 use crate::media::{MediaKind, kind_of};
-use crate::tab::{Content, ImageContent, MediaContent, Tab};
+use crate::tab::{Content, MediaContent, Tab};
 use crate::ui::{Btn, KeyPress, Theme};
 use crate::window::{Action, Overlay, Win};
 use std::collections::HashMap;
@@ -107,6 +107,8 @@ pub struct App {
     pub export_id: u64,
     /// Work on files in the background.
     pub jobs: Vec<crate::batch::Job>,
+    /// Tone and colour to carry to other photos.
+    pub copied: Option<(crate::gfx::Adjust, crate::media::develop::Curve)>,
     /// Changes on disk seen while a job was moving files.
     pub deferred: Vec<Changes>,
     /// The user has agreed to stop the jobs and quit.
@@ -163,6 +165,7 @@ impl App {
             config_dirty: false,
             config_saved_at: Instant::now(),
             export_id: 0,
+            copied: None,
             jobs: Vec::new(),
             deferred: Vec::new(),
             leaving: false,
@@ -466,6 +469,7 @@ impl App {
         let cached = self.sh().loader.cache.get(&path);
         let Some(win) = self.windows.get_mut(&wid) else { return };
         let Some(tab) = win.tabs.get_mut(idx) else { return };
+        let mut ready = None;
         tab.content = Content::Empty; // drops any player
         tab.path = Some(path.clone());
         tab.kind = kind;
@@ -476,6 +480,8 @@ impl App {
         tab.load_started = Instant::now();
         tab.raw_full_requested = false;
         tab.reload = false;
+        tab.resized = false;
+        tab.loupe_due = tab.loupe.is_some();
         tab.reading_scroll = 0.0;
         tab.push_history(&path);
         if !relist {
@@ -489,11 +495,8 @@ impl App {
         let tab_id = tab.id;
         match kind {
             Some(k) if k.is_image() => {
-                if let Some(d) = cached {
-                    tab.content = Content::Image(ImageContent::new(d));
-                } else {
-                    tab.content = Content::Loading;
-                }
+                tab.content = Content::Loading;
+                ready = cached;
             }
             Some(k) if k.is_av() => {
                 // libmpv is loaded on first use, not at startup
@@ -523,8 +526,11 @@ impl App {
             }
             _ => tab.content = Content::Error(t("error.open").to_string()),
         }
-        let is_loading = matches!(tab.content, Content::Loading);
+        let is_loading = matches!(tab.content, Content::Loading) && ready.is_none();
         win.request_redraw();
+        if let Some(d) = ready {
+            self.show_image(wid, idx, d);
+        }
         if is_loading {
             self.sh().loader.request_decode(&path, Stage::Quick, PRIO_CURRENT);
         }
@@ -661,41 +667,37 @@ impl App {
                 match result {
                     Ok(d) => {
                         self.sh().loader.cache.insert(path.clone(), d.clone());
-                        for w in self.windows.values_mut() {
-                            let mut touched = false;
-                            for tab in w.tabs.iter_mut() {
+                        let (mut show, mut developed) = (Vec::new(), Vec::new());
+                        for (wid, w) in self.windows.iter_mut() {
+                            for (i, tab) in w.tabs.iter_mut().enumerate() {
                                 if tab.path.as_deref() != Some(path.as_path()) {
                                     continue;
                                 }
                                 if std::mem::take(&mut tab.reload) {
-                                    let same = tab.image().is_some_and(|i| i.size() == (d.width, d.height));
+                                    let same = tab.image().is_some_and(|i| (i.source.width, i.source.height) == (d.width, d.height));
                                     if !same {
                                         tab.view = Default::default();
+                                        tab.loupe_due = tab.loupe.is_some();
                                     }
-                                    tab.edit.reset();
                                     tab.raw_full_requested = false;
-                                    tab.content = Content::Image(ImageContent::new(d.clone()));
-                                    touched = true;
+                                    show.push((*wid, i));
                                     continue;
                                 }
-                                match &mut tab.content {
-                                    Content::Loading => {
-                                        tab.content = Content::Image(ImageContent::new(d.clone()));
-                                        touched = true;
-                                    }
-                                    Content::Image(img) if img.source.preview && !d.preview => {
-                                        // full RAW develop arrived: keep edits only if none
-                                        if tab.edit.active().is_empty() {
-                                            *img = ImageContent::new(d.clone());
-                                            touched = true;
-                                        }
-                                    }
+                                match &tab.content {
+                                    Content::Loading => show.push((*wid, i)),
+                                    Content::Image(img) if img.source.preview && !d.preview => developed.push((*wid, i)),
                                     _ => {}
                                 }
                             }
-                            if touched {
-                                w.request_redraw();
-                            }
+                        }
+                        for (wid, i) in show {
+                            self.show_image(wid, i, d.clone());
+                        }
+                        for (wid, i) in developed {
+                            self.show_developed(wid, i, d.clone());
+                        }
+                        for w in self.windows.values().filter(|w| w.tabs.iter().any(|t| t.path.as_deref() == Some(path.as_path()))) {
+                            w.window.request_redraw();
                         }
                     }
                     Err(e) => {
@@ -747,13 +749,19 @@ impl App {
                 if let Some(w) = self.windows.values_mut().find(|w| w.tabs.iter().any(|t| t.id == tab_id)) {
                     if let Some(tab) = w.tabs.iter_mut().find(|t| t.id == tab_id && t.edit.serial == serial) {
                         tab.edit.busy = false;
+                        tab.edit.hold = false;
                         match result {
                             Ok(d) => {
+                                let resized = std::mem::take(&mut tab.resized);
                                 if let Content::Image(img) = &mut tab.content {
+                                    let (old, new) = (img.size(), (d.width, d.height));
                                     img.display = d;
                                     img.gpu = None;
                                     img.gpu_frame = usize::MAX;
                                     img.frame = 0;
+                                    if resized {
+                                        tab.rescale_view(old, new);
+                                    }
                                 }
                             }
                             Err(e) => w.toasts.push(crate::window::Toast { text: e, error: true, until: Instant::now() + Duration::from_secs(4), key: None }),
@@ -855,7 +863,15 @@ impl App {
                 }
             }
             Msg::Marks { serial, read } => self.marks_arrived(serial, read),
-            Msg::Marked { path, result } => self.marked(path, result),
+            Msg::Marked { path, edits, result } => self.marked(path, edits, result),
+            Msg::Shaped { path, result } => {
+                for w in self.windows.values_mut() {
+                    for s in w.compare.iter_mut().flat_map(|c| &mut c.shots).filter(|s| s.path == path) {
+                        s.shaped(&result);
+                        w.window.request_redraw();
+                    }
+                }
+            }
             Msg::Histogram { window, key, data } => {
                 if let Some(w) = self.windows.get_mut(&window) {
                     w.histogram.key = key;
@@ -1147,13 +1163,19 @@ impl App {
         }
         tab.edit.push(op);
         tab.edit.selection = None;
-        self.rebuild_edits(wid);
+        self.edits_changed(wid);
     }
 
     /// Recompute the displayed image from the edit list (in the background).
     pub fn rebuild_edits(&mut self, wid: WindowId) {
+        if let Some(i) = self.windows.get(&wid).map(|w| w.active) {
+            self.rebuild_tab(wid, i);
+        }
+    }
+
+    pub fn rebuild_tab(&mut self, wid: WindowId, i: usize) {
         let Some(w) = self.windows.get_mut(&wid) else { return };
-        let tab = w.tab_mut();
+        let Some(tab) = w.tabs.get_mut(i) else { return };
         let tab_id = tab.id;
         let geo = tab.edit.geometric();
         let Some(img) = tab.image_mut() else { return };
@@ -1168,7 +1190,7 @@ impl App {
         let serial = tab.edit.serial;
         tab.edit.busy = true;
         // fast path: one more op on top of what is shown
-        let (base, ops) = if geo.len() == tab.edit.applied.len() + 1 && geo[..tab.edit.applied.len()] == tab.edit.applied[..] {
+        let (base, ops) = if !tab.edit.applied.is_empty() && geo.len() == tab.edit.applied.len() + 1 && geo[..tab.edit.applied.len()] == tab.edit.applied[..] {
             (current, vec![geo.last().unwrap().clone()])
         } else {
             (source.clone(), geo.clone())
@@ -1181,6 +1203,7 @@ impl App {
             img.gpu = None;
             img.gpu_frame = usize::MAX;
             tab.edit.busy = false;
+            tab.edit.hold = false;
             w.request_redraw();
             self.update_title(wid);
             return;
@@ -1224,7 +1247,7 @@ impl App {
         let mut dst = src_path.clone();
         let writable = src_path.as_ref().map(|p| crate::edit::can_write(&crate::media::ext_of(p))).unwrap_or(false);
         if !save_as && !tab.edit.dirty() && src_path.is_some() {
-            w.toast(t("toast.nothingToSave"), false);
+            w.toast(t(if is_raw { "toast.rawKept" } else { "toast.nothingToSave" }), false);
             return;
         }
         if save_as || dst.is_none() || is_raw || !writable {
@@ -1253,7 +1276,14 @@ impl App {
         let Some(dst) = dst else { return };
         let job = crate::edit::SaveJob { image: display, adjust, curve, info, quality, path: dst.clone() };
         self.sh().loader.spawn(PRIO_CURRENT, move || {
+            // titles, keywords and so on; RAW files keep theirs in a sidecar
+            let xmp = src_path.as_deref().and_then(crate::media::marks::packet);
             let result = crate::edit::save_image(job);
+            if let Some(x) = xmp.filter(|_| result.is_ok()) {
+                if let Err(e) = crate::media::marks::put_packet(&dst, &x) {
+                    log::warn!("XMP of {}: {e}", dst.display());
+                }
+            }
             Some(Msg::Saved { tab: tab_id, path: dst, result })
         });
     }

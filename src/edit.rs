@@ -2,6 +2,7 @@
 //! live colour adjustments, saving with metadata, and media export via mpv.
 
 use crate::gfx::Adjust;
+use crate::media::develop::Settings;
 use crate::media::decode::{Decoded, Frame, ImageInfo, Pixels};
 use image::{ImageBuffer, Primitive, Rgba, RgbaImage};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,10 @@ pub struct EditState {
     pub live_adjust: Option<Adjust>,
     pub live_curve: Option<Vec<(f32, f32)>>,
     pub serial: u64,
+    /// Size of the source the operations were made for.
+    pub base: (u32, u32),
+    /// The photo is not shown before it is cropped and turned as kept.
+    pub hold: bool,
     /// Geometric ops that `display` currently reflects.
     pub applied: Vec<EditOp>,
     pub busy: bool,
@@ -125,7 +130,56 @@ impl EditState {
     }
 
     pub fn reset(&mut self) {
-        *self = EditState::default();
+        // work still under way for the old edits must not be taken for new
+        *self = EditState { serial: self.serial + 1, ..Default::default() };
+    }
+
+    /// What is kept with a RAW file.
+    pub fn settings(&self) -> Settings {
+        let mut ops: Vec<EditOp> = Vec::new();
+        for op in self.geometric() {
+            match (ops.last_mut(), &op) {
+                (Some(EditOp::Rotate(a)), EditOp::Rotate(b)) => {
+                    *a = (*a + b).rem_euclid(4);
+                    if *a == 0 {
+                        ops.pop();
+                    }
+                }
+                (Some(EditOp::FlipH), EditOp::FlipH) | (Some(EditOp::FlipV), EditOp::FlipV) => {
+                    ops.pop();
+                }
+                _ => ops.push(op),
+            }
+        }
+        let (adjust, curve) = self.committed_adjust();
+        Settings { size: Some(self.base).filter(|b| b.0 > 0 && b.1 > 0), ops, adjust, curve }
+    }
+
+    /// Start from the settings kept with a photo of this size.
+    pub fn load(&mut self, s: &Settings, size: (u32, u32)) {
+        // the old shape stays only if it has reached the screen
+        let applied = if self.busy { Vec::new() } else { std::mem::take(&mut self.applied) };
+        self.reset();
+        self.base = size;
+        self.ops = s.ops_for(size);
+        self.hold = !self.ops.is_empty() && applied.is_empty();
+        self.applied = applied;
+        if s.has_colour() {
+            self.ops.push(EditOp::Adjust(s.adjust, s.curve.clone()));
+        }
+        self.pos = self.ops.len();
+        self.saved_pos = self.pos;
+    }
+
+    /// The same picture came in another size.
+    pub fn rescale(&mut self, size: (u32, u32)) {
+        if self.base != size && self.base.0 > 0 {
+            self.ops = crate::media::develop::scaled(&self.ops, self.base, size, true);
+        }
+        self.base = size;
+        self.applied.clear();
+        self.busy = false;
+        self.serial += 1;
     }
 }
 
@@ -513,7 +567,13 @@ pub fn corrected(px: &Pixels, a: &Adjust, curve: &[(f32, f32)]) -> Pixels {
     }
 }
 
-pub fn save_image(mut job: SaveJob) -> Result<(), String> {
+pub fn save_image(job: SaveJob) -> Result<(), String> {
+    let path = job.path.clone();
+    write_atomic(&path, &encode_image(job)?)
+}
+
+/// The file for `job.path`, not written yet.
+pub fn encode_image(mut job: SaveJob) -> Result<Vec<u8>, String> {
     let ext = crate::media::ext_of(&job.path);
     if !can_write(&ext) {
         return Err(format!("can't write .{ext} files"));
@@ -617,7 +677,7 @@ pub fn save_image(mut job: SaveJob) -> Result<(), String> {
             out = dyn_img.encoder().bytes().to_vec();
         }
     }
-    write_atomic(&job.path, &out)
+    Ok(out)
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {

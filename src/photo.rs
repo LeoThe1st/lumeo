@@ -3,6 +3,7 @@
 use crate::app::{App, OpenTarget};
 use crate::i18n::{t, tf};
 use crate::media::decode::{Decoded, Stage};
+use crate::media::develop::{self, Settings};
 use crate::media::folder::Entry;
 use crate::media::loader::{Loader, Msg, PRIO_CURRENT, PRIO_FULL};
 use crate::media::marks::{self, Change, Filter};
@@ -23,20 +24,57 @@ pub struct Shot {
     pub image: Option<Arc<Decoded>>,
     pub gpu: Option<Arc<GpuImage>>,
     pub failed: bool,
+    /// Corrections kept with a RAW file.
+    pub look: Option<Settings>,
+    /// A decode that has to be cropped or turned first.
+    waiting: Option<Arc<Decoded>>,
+    busy: bool,
 }
 
 impl Shot {
     fn new(path: PathBuf) -> Shot {
-        Shot { path, image: None, gpu: None, failed: false }
+        let look = develop::read(&path);
+        Shot { path, image: None, gpu: None, failed: false, look, waiting: None, busy: false }
+    }
+
+    fn take(&mut self, d: Arc<Decoded>) {
+        if self.look.as_ref().is_some_and(|s| !s.ops.is_empty()) {
+            self.waiting = Some(d);
+        } else {
+            self.image = Some(d);
+            self.gpu = None;
+        }
+    }
+
+    pub fn shaped(&mut self, r: &Result<Arc<Decoded>, String>) {
+        // reloaded meanwhile
+        if !std::mem::take(&mut self.busy) {
+            return;
+        }
+        match r {
+            Ok(d) => {
+                self.image = Some(d.clone());
+                self.gpu = None;
+            }
+            Err(_) => self.failed = true,
+        }
+    }
+
+    /// The corrections of the file changed.
+    pub fn corrected(&mut self) {
+        let look = develop::read(&self.path);
+        let ops = |s: &Option<Settings>| s.as_ref().map(|s| s.ops.clone()).unwrap_or_default();
+        if ops(&look) == ops(&self.look) {
+            self.look = look;
+        } else {
+            self.reload();
+        }
     }
 
     /// A decode of this file has finished.
     pub fn decoded(&mut self, r: &Result<Arc<Decoded>, String>) {
         match r {
-            Ok(d) if self.image.is_none() || !d.preview => {
-                self.image = Some(d.clone());
-                self.gpu = None;
-            }
+            Ok(d) if self.image.is_none() || !d.preview => self.take(d.clone()),
             Ok(_) => {}
             // also stops asking for a develop that doesn't work
             Err(_) => self.failed = true,
@@ -50,12 +88,32 @@ impl Shot {
 
     /// Take the best decode there is; a RAW preview is followed by a develop.
     pub fn load(&mut self, loader: &mut Loader, up: &crate::gfx::Uploader) {
-        if self.failed || self.image.as_ref().is_some_and(|d| !d.preview) {
+        let full = self.image.as_ref().is_some_and(|d| !d.preview);
+        // a decode that has just arrived is not on the graphics card yet
+        if self.failed || self.busy || full && self.gpu.is_some() {
             return;
         }
-        if let Some(d) = loader.cache.peek(&self.path).filter(|d| self.image.is_none() || !d.preview).cloned() {
-            self.image = Some(d);
-            self.gpu = None;
+        if !full && self.waiting.is_none() {
+            if let Some(d) = loader.cache.peek(&self.path).filter(|d| self.image.is_none() || !d.preview).cloned() {
+                self.take(d);
+            }
+        }
+        if let Some(d) = self.waiting.take() {
+            self.busy = true;
+            let ops = self.look.as_ref().map(|s| s.ops_for((d.width, d.height))).unwrap_or_default();
+            let (path, up) = (self.path.clone(), up.clone());
+            loader.spawn(PRIO_CURRENT, move || {
+                let shape = || -> Result<Arc<Decoded>, String> {
+                    let mut out = crate::edit::apply_ops(&*d.with_pixels()?, &ops)?;
+                    out.preview = d.preview;
+                    out.gpu = Some(Arc::new(out.upload(&up, 0)));
+                    // only the texture is needed here
+                    out.frames.iter_mut().for_each(|f| f.px = crate::media::decode::Pixels::none());
+                    Ok(Arc::new(out))
+                };
+                Some(Msg::Shaped { path, result: shape() })
+            });
+            return;
         }
         if self.gpu.is_none() {
             self.gpu = self.image.as_ref().and_then(|d| d.gpu.clone().or_else(|| d.has_pixels().then(|| Arc::new(d.upload(up, 0)))));
@@ -79,11 +137,13 @@ pub struct Compare {
     pub center: Vec2,
     /// Size and pane of the open photo in the last frame.
     pub last: Option<(Vec2, Rect)>,
+    /// The same for the pane under the mouse.
+    pub under: Option<(Vec2, Rect)>,
 }
 
 impl Compare {
     pub fn new(paths: Vec<PathBuf>) -> Compare {
-        Compare { shots: paths.into_iter().map(Shot::new).collect(), active: 0, zoom: 1.0, center: vec2(0.5, 0.5), last: None }
+        Compare { shots: paths.into_iter().map(Shot::new).collect(), active: 0, zoom: 1.0, center: vec2(0.5, 0.5), last: None, under: None }
     }
 
     pub fn has(&self, p: &Path) -> bool {
@@ -174,8 +234,10 @@ impl App {
     }
 
     pub fn marks_arrived(&mut self, serial: u64, read: Vec<(PathBuf, marks::Mark)>) {
+        // the RAW file of a pair is shown when it has corrections
+        let shown = self.config.pair_raw && read.iter().any(|(p, m)| m.edits != self.marks.get(p).edits);
         if self.marks.merge(read, serial) {
-            self.refresh_lists(true);
+            self.refresh_lists(!shown);
         }
     }
 
@@ -191,7 +253,9 @@ impl App {
             }
             if let Some(g) = w.gallery_mut() {
                 if !(filtered && g.nav.filter.is_none()) {
+                    crate::corrections::follow_shown(g, &self.marks);
                     g.nav.refresh(pairs && g.folder.is_some(), &self.marks, g.selected.as_deref());
+                    crate::corrections::follow_shown(g, &self.marks);
                 }
             }
             w.request_redraw();
@@ -237,12 +301,17 @@ impl App {
             self.marks.set(p, *m);
             marks::enqueue(p, *m);
         }
+        self.write_queued();
+    }
+
+    /// Write queued marks and corrections in the background.
+    pub fn write_queued(&mut self) {
         let (tx, waker) = self.sh().loader.sender();
         self.sh().loader.spawn_io(move || {
             // one by one, so the folder watcher doesn't take these for new photos
-            marks::flush(|path, r| {
+            marks::flush(|path, edits, r| {
                 let result = r.map(|_| Entry::from_path(&path));
-                let _ = tx.send(Msg::Marked { path, result });
+                let _ = tx.send(Msg::Marked { path, edits, result });
                 waker();
             });
             None
@@ -256,7 +325,7 @@ impl App {
         lists.find_map(|n| n.entries.iter().find(|e| e.path == p)?.pair.clone())
     }
 
-    pub fn marked(&mut self, p: PathBuf, result: Result<Option<Entry>, String>) {
+    pub fn marked(&mut self, p: PathBuf, edits: bool, result: Result<Option<Entry>, String>) {
         match result {
             // our own change: the photo itself is the same, keep it as it is
             Ok(Some(e)) => {
@@ -271,9 +340,12 @@ impl App {
             }
             Ok(None) => {}
             Err(e) => {
+                if edits {
+                    self.edits_failed(&p);
+                }
                 let name = crate::media::folder::file_name(&p);
                 if let Some(w) = self.last_active.and_then(|id| self.windows.get_mut(&id)) {
-                    w.toast_keyed(tf("toast.markFailed", &[&name, &e]), true, Some("mark"));
+                    w.toast_keyed(tf(if edits { "toast.editsFailed" } else { "toast.markFailed" }, &[&name, &e]), true, Some("mark"));
                     w.request_redraw();
                 }
                 // show what the file really says

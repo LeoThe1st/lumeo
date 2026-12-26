@@ -45,6 +45,8 @@ pub struct Cx<'a> {
     pub wid: WindowId,
     pub window_count: usize,
     pub config_changed: bool,
+    /// Tone and colour of a photo were copied.
+    pub can_paste: bool,
 }
 
 impl Cx<'_> {
@@ -66,7 +68,7 @@ impl Cx<'_> {
 
 pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Color) {
     let window_count = app.windows.len();
-    let App { sh, windows, config, keymap, pages, marks, updates, jobs, .. } = app;
+    let App { sh, windows, config, keymap, pages, marks, updates, jobs, copied, .. } = app;
     let sh = sh.as_mut().unwrap();
     let crate::app::Shared { renderer, text, loader, thumbs, theme } = sh;
     let w = windows.get_mut(&wid).unwrap();
@@ -91,6 +93,7 @@ pub fn build_frame(app: &mut App, wid: WindowId) -> (DrawList, Vec<Action>, Colo
         wid,
         window_count,
         config_changed: false,
+        can_paste: copied.is_some(),
     };
     {
         let mut ui = Ui::begin(&input, &mut dl, text, &th, &mut st, scale, screen);

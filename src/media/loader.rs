@@ -22,8 +22,11 @@ pub enum Msg {
     Gallery { key: String, items: Vec<super::folder::Entry> },
     /// Marks read from files; `serial` is from before the reading started.
     Marks { serial: u64, read: Vec<(PathBuf, super::marks::Mark)> },
-    /// A mark was written: the file's new date and size, or what went wrong.
-    Marked { path: PathBuf, result: Result<Option<super::folder::Entry>, String> },
+    /// A mark, or with `edits` the corrections, were written: the file's new
+    /// date and size, or what went wrong.
+    Marked { path: PathBuf, edits: bool, result: Result<Option<super::folder::Entry>, String> },
+    /// A photo to compare, cropped and turned.
+    Shaped { path: PathBuf, result: Result<Arc<Decoded>, String> },
     Histogram { window: winit::window::WindowId, key: u64, data: crate::media::histogram::Histogram },
     Search { serial: u64, items: Vec<PathBuf> },
     FolderChanged(super::watch::Changes),

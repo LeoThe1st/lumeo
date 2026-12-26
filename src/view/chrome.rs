@@ -457,7 +457,8 @@ pub fn bottom_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     if zresp.hovered {
         ui.dl.rect(zr, th.hover, ui.sp(6.0));
     }
-    ui.text_in(zr, &zoom_txt, ui.font(12.5), th.text, Align::Center);
+    let checking = w.compare.is_none() && w.tab().loupe.is_some();
+    ui.text_in(zr, &zoom_txt, ui.font(12.5), if checking { th.accent } else { th.text }, Align::Center);
     ui.tooltip(&zresp, &cx.tip(t("tip.zoomFit"), Command::ZoomFit));
     if zresp.clicked && w.compare.is_some() {
         cx.cmd(Command::ZoomFit);

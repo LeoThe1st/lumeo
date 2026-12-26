@@ -381,7 +381,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
         }
         Back => history(app, wid, -1),
         Forward => history(app, wid, 1),
-        ZoomIn | ZoomOut | ZoomFit | Zoom25 | Zoom50 | Zoom100 | Zoom200 if app.windows[&wid].compare.is_some() => {
+        ZoomIn | ZoomOut | ZoomFit | Zoom25 | Zoom50 | Zoom100 | Zoom200 | Loupe if app.windows[&wid].compare.is_some() => {
             let w = app.windows.get_mut(&wid).unwrap();
             crate::view::compare::zoom_command(w, c);
         }
@@ -397,6 +397,23 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
             }
             let z = tab.view.effective(iw, ih, vp);
             w.toast_keyed(tf("toast.zoom", &[&format!("{:.0}", z * 100.0)]), false, Some("zoom"));
+            w.request_redraw();
+        }
+        Loupe => {
+            let w = app.windows.get_mut(&wid).unwrap();
+            w.reading = false;
+            let m = w.input.mouse;
+            let tab = w.tab_mut();
+            let Some((iw, ih)) = tab.display_size().filter(|_| tab.image().is_some()) else { return };
+            if tab.loupe.take().is_some() {
+                tab.view.fit = true;
+            } else {
+                let at = if vp.contains(m) { m } else { vp.center() };
+                let spot = tab.view.screen_to_image(at, iw, ih, vp);
+                tab.view.set_zoom_at(1.0, at, iw, ih, vp);
+                tab.loupe = Some((vec2((spot.x / iw).clamp(0.0, 1.0), (spot.y / ih).clamp(0.0, 1.0)), 1.0));
+                w.toast_keyed(t("toast.loupe"), false, Some("zoom"));
+            }
             w.request_redraw();
         }
         Zoom25 => zoom_to(app, wid, Some(0.25)),
@@ -540,7 +557,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
                 if ok {
                     tab.edit.live_adjust = None;
                     tab.edit.live_curve = None;
-                    app.rebuild_edits(wid);
+                    app.edits_changed(wid);
                 }
             }
         }
@@ -600,6 +617,9 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
             }
             w.side = if w.side == SidePanel::Adjust { SidePanel::None } else { SidePanel::Adjust };
         }
+        CopyAdjust => app.copy_adjust(wid),
+        PasteAdjust => app.paste_adjust(wid),
+        ResetAdjust => app.reset_adjust(wid),
         CropMode => {
             let w = app.windows.get_mut(&wid).unwrap();
             w.compare = None;
@@ -650,7 +670,7 @@ pub fn exec(app: &mut App, wid: WindowId, c: Command) {
                 tab.edit.pos = 0;
                 tab.edit.live_adjust = None;
                 tab.edit.live_curve = None;
-                app.rebuild_edits(wid);
+                app.edits_changed(wid);
             }
         }
         SelectAll => {

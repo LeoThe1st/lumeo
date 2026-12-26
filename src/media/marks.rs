@@ -14,6 +14,8 @@ use std::time::SystemTime;
 const NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
 /// Lightroom Classic 13.2 and later keep flags here: `pick` is 1, 0 or -1.
 const NS_DM: &str = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
+/// What this program adds itself: the corrections of RAW files.
+const NS_OWN: &str = "https://github.com/LeoThe1st/lumeo/xmp/1.0/";
 const NS_RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,11 +24,14 @@ pub struct Mark {
     pub rating: u8,
     /// 1 = picked, -1 = rejected.
     pub pick: i8,
+    /// A RAW file with corrections kept next to it, see [`super::develop`].
+    pub edits: bool,
 }
 
 impl Mark {
+    /// No stars and no flag.
     pub fn is_none(&self) -> bool {
-        *self == Mark::default()
+        self.rating == 0 && self.pick == 0
     }
 }
 
@@ -92,7 +97,8 @@ impl Marks {
     pub fn of(&self, path: &Path, pair: Option<&Path>) -> Mark {
         let m = self.get(path);
         match pair {
-            Some(p) if m.is_none() => self.get(p),
+            // corrections belong to the file that is shown
+            Some(p) if m.is_none() => Mark { edits: m.edits, ..self.get(p) },
             _ => m,
         }
     }
@@ -105,7 +111,18 @@ impl Marks {
     pub fn set(&mut self, path: &Path, m: Mark) {
         self.serial += 1;
         self.edited.insert(path.to_path_buf(), self.serial);
+        // the mark may come from the other file of a pair
+        let m = Mark { edits: self.get(path).edits, ..m };
         self.map.insert(path.to_path_buf(), m);
+    }
+
+    /// Returns whether this is news.
+    pub fn set_edits(&mut self, path: &Path, edits: bool) -> bool {
+        self.serial += 1;
+        self.edited.insert(path.to_path_buf(), self.serial);
+        let old = self.get(path);
+        self.map.insert(path.to_path_buf(), Mark { edits, ..old });
+        old.edits != edits
     }
 
     /// Files have new names, or copies.
@@ -168,33 +185,75 @@ pub fn read(path: &Path) -> Mark {
         e if is_embedded(e) => jpeg_packet(path),
         _ => std::fs::read(sidecar(path)).ok(),
     };
-    packet.and_then(|p| String::from_utf8(p).ok()).and_then(|x| parse(&x)).unwrap_or_default()
+    let m = packet.and_then(|p| String::from_utf8(p).ok()).and_then(|x| parse(&x)).unwrap_or_default();
+    Mark { edits: m.edits && kind_of(path) == Some(MediaKind::Raw), ..m }
+}
+
+/// The corrections kept next to a RAW file.
+pub fn read_edits(path: &Path) -> Option<String> {
+    let x = String::from_utf8(std::fs::read(sidecar(path)).ok()?).ok()?;
+    let s = scan(&x)?;
+    s.found.iter().find(|f| f.ns == NS_OWN).map(|f| x[f.value.clone()].trim().to_string()).filter(|v| !v.is_empty())
+}
+
+pub fn write_edits(path: &Path, edits: Option<&str>) -> Result<(), String> {
+    change_sidecar(path, edits.is_some(), |x| set_props(x, &[(NS_OWN, "Edits", edits.map(str::to_string))]))
+}
+
+/// The XMP data inside a JPEG or PNG file.
+pub fn packet(path: &Path) -> Option<String> {
+    let p = match ext_of(path).as_str() {
+        "png" => png_packet(path),
+        e if is_embedded(e) => jpeg_packet(path),
+        _ => None,
+    };
+    String::from_utf8(p?).ok()
+}
+
+/// Give a file that was written anew the XMP data it had before.
+pub fn put_packet(path: &Path, packet: &str) -> Result<(), String> {
+    // its pixels are upright now
+    let mut x = packet.to_string();
+    if let Some(at) = x.find("tiff:Orientation=\"").map(|i| i + 18) {
+        if x.as_bytes().get(at + 1) == Some(&b'"') {
+            x.replace_range(at..at + 1, "1");
+        }
+    }
+    match ext_of(path).as_str() {
+        "png" => change_png(path, |_| Ok(Some(x))),
+        e if is_embedded(e) => change_jpeg(path, |_| Ok(Some(x))),
+        _ => Ok(()),
+    }
 }
 
 pub fn write(path: &Path, m: Mark) -> Result<(), String> {
+    let embedded = |old: Option<&str>| match old {
+        Some(x) => update_padded(x, m).map(Some),
+        None if m.is_none() => Ok(None),
+        None => Ok(Some(wrap(&new_packet(m)))),
+    };
     match ext_of(path).as_str() {
-        "png" => write_png(path, m),
-        e if is_embedded(e) => write_jpeg(path, m),
-        ext => {
-            let side = sidecar(path);
-            let old = match std::fs::read(&side) {
-                Ok(b) => Some(String::from_utf8(b).map_err(|_| format!("{} is not a UTF-8 XMP file", side.display()))?),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.to_string()),
-            };
-            let new = match old {
-                Some(x) => update(&x, m)?,
-                None if m.is_none() => return Ok(()),
-                None => {
-                    let x = new_packet(m);
-                    // Camera Raw checks which file the sidecar belongs to
-                    let raw = kind_of(path) == Some(MediaKind::Raw);
-                    if raw { x.replacen(" rdf:about=\"\"", &sidecar_for(ext), 1) } else { x }
-                }
-            };
-            crate::edit::write_atomic(&side, new.as_bytes())
-        }
+        "png" => change_png(path, embedded),
+        e if is_embedded(e) => change_jpeg(path, embedded),
+        _ => change_sidecar(path, !m.is_none(), |x| update(x, m)),
     }
+}
+
+/// Change the sidecar of a file; `create` it if there is none.
+fn change_sidecar(path: &Path, create: bool, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+    let side = sidecar(path);
+    let new = match std::fs::read(&side) {
+        Ok(b) => change(&String::from_utf8(b).map_err(|_| format!("{} is not a UTF-8 XMP file", side.display()))?)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let x = tidy(change(&bare())?);
+            // Camera Raw checks which file the sidecar belongs to
+            let raw = kind_of(path) == Some(MediaKind::Raw);
+            if raw { x.replacen(" rdf:about=\"\"", &sidecar_for(&ext_of(path)), 1) } else { x }
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    crate::edit::write_atomic(&side, new.as_bytes())
 }
 
 fn sidecar_for(ext: &str) -> String {
@@ -245,32 +304,66 @@ pub fn read_all(entries: &[Entry], mut deliver: impl FnMut(Vec<(PathBuf, Mark)>)
 
 // ---------------------------------------------------------------- write queue
 
-/// Marks waiting to be written. A newer mark replaces an older one.
-static QUEUE: Mutex<Vec<(PathBuf, Mark)>> = Mutex::new(Vec::new());
+enum Queued {
+    Mark(Mark),
+    Edits(Option<String>),
+}
+
+/// What waits to be written. A newer mark replaces an older one.
+static QUEUE: Mutex<Vec<(PathBuf, Queued)>> = Mutex::new(Vec::new());
 static WRITER: Mutex<()> = Mutex::new(());
+/// Corrections that are not in their files yet: they count, not the files.
+static UNWRITTEN: LazyLock<Mutex<HashMap<PathBuf, Option<String>>>> = LazyLock::new(Default::default);
 
 pub fn enqueue(path: &Path, m: Mark) {
     let mut q = QUEUE.lock().unwrap();
-    q.retain(|(p, _)| p != path);
-    q.push((path.to_path_buf(), m));
+    q.retain(|(p, w)| p != path || !matches!(w, Queued::Mark(_)));
+    q.push((path.to_path_buf(), Queued::Mark(m)));
 }
 
-/// Write what is queued, one file at a time, telling `done` how each went.
-/// Also called on exit, so nothing is lost.
-pub fn flush(mut done: impl FnMut(PathBuf, Result<(), String>)) {
+pub fn enqueue_edits(path: &Path, edits: Option<String>) {
+    let mut q = QUEUE.lock().unwrap();
+    q.retain(|(p, w)| p != path || !matches!(w, Queued::Edits(_)));
+    UNWRITTEN.lock().unwrap().insert(path.to_path_buf(), edits.clone());
+    q.push((path.to_path_buf(), Queued::Edits(edits)));
+}
+
+/// The corrections of a RAW file, also when they are still being written.
+pub fn current_edits(path: &Path) -> Option<String> {
+    if let Some(e) = UNWRITTEN.lock().unwrap().get(path) {
+        return e.clone();
+    }
+    read_edits(path)
+}
+
+/// Write what is queued, one file at a time, telling `done` how each went and
+/// whether it was about corrections. Also called on exit, so nothing is lost.
+pub fn flush(mut done: impl FnMut(PathBuf, bool, Result<(), String>)) {
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let next = {
             let mut q = QUEUE.lock().unwrap();
             if q.is_empty() { None } else { Some(q.remove(0)) }
         };
-        let Some((p, m)) = next else { return };
-        let r = write(&p, m);
+        let Some((p, w)) = next else { return };
+        let r = match &w {
+            Queued::Mark(m) => write(&p, *m),
+            Queued::Edits(e) => {
+                let r = write_edits(&p, e.as_deref());
+                let mut left = UNWRITTEN.lock().unwrap();
+                // newer ones may have come meanwhile
+                if left.get(&p) == Some(e) {
+                    left.remove(&p);
+                }
+                r
+            }
+        };
+        let edits = matches!(w, Queued::Edits(_));
         if let Err(e) = &r {
-            log::warn!("rating {}: {e}", p.display());
+            log::warn!("{} {}: {e}", if edits { "corrections" } else { "rating" }, p.display());
         }
         CACHE.lock().unwrap().remove(&p);
-        done(p, r);
+        done(p, edits, r);
     }
 }
 
@@ -350,7 +443,7 @@ struct Found {
     value: std::ops::Range<usize>,
 }
 
-const PROPS: [(&str, &str); 3] = [(NS_XMP, "Rating"), (NS_DM, "pick"), (NS_DM, "good")];
+const PROPS: [(&str, &str); 4] = [(NS_XMP, "Rating"), (NS_DM, "pick"), (NS_DM, "good"), (NS_OWN, "Edits")];
 
 struct Scan {
     found: Vec<Found>,
@@ -444,13 +537,12 @@ fn parse(x: &str) -> Option<Mark> {
     if stars < 0.0 && pick == 0 {
         pick = -1;
     }
-    Some(Mark { rating: stars.clamp(0.0, 5.0) as u8, pick })
+    Some(Mark { rating: stars.clamp(0.0, 5.0) as u8, pick, edits: get("Edits").is_some_and(|v| !v.is_empty()) })
 }
 
 /// Change the marks in a packet and leave everything else as it is.
 fn update(x: &str, m: Mark) -> Result<String, String> {
-    const BAD: &str = "the XMP data can't be read, so it was left alone";
-    let s = scan(x).ok_or(BAD)?;
+    let s = scan(x).ok_or(BAD_XMP)?;
     let good = match m.pick {
         1 => Some("true"),
         -1 => Some("false"),
@@ -463,10 +555,18 @@ fn update(x: &str, m: Mark) -> Result<String, String> {
         (NS_DM, "pick", pick),
         (NS_DM, "good", good.map(str::to_string)),
     ];
+    set_props(x, &values)
+}
+
+const BAD_XMP: &str = "the XMP data can't be read, so it was left alone";
+
+/// Set properties of a packet, or remove those without a value.
+fn set_props(x: &str, values: &[(&'static str, &'static str, Option<String>)]) -> Result<String, String> {
+    let s = scan(x).ok_or(BAD_XMP)?;
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut add = String::new();
     let mut declared: HashMap<String, String> = s.scope.clone();
-    for (ns, name, value) in &values {
+    for (ns, name, value) in values {
         let mut placed = false;
         for f in s.found.iter().filter(|f| f.ns == *ns && f.name == *name) {
             match value {
@@ -480,8 +580,12 @@ fn update(x: &str, m: Mark) -> Result<String, String> {
         let Some(v) = value.as_ref().filter(|_| !placed) else { continue };
         let known = declared.iter().find(|(p, n)| n == ns && !p.is_empty()).map(|(p, _)| p.clone());
         let prefix = known.unwrap_or_else(|| {
-            let usual = if *ns == NS_XMP { "xmp" } else { "xmpDM" };
-            let p = if declared.contains_key(usual) { format!("lumeo{usual}") } else { usual.to_string() };
+            let usual = match *ns {
+                NS_XMP => "xmp",
+                NS_DM => "xmpDM",
+                _ => "lumeo",
+            };
+            let p = if declared.contains_key(usual) { format!("{usual}Lumeo") } else { usual.to_string() };
             add.push_str(&format!("\n    xmlns:{p}=\"{ns}\""));
             declared.insert(p.clone(), ns.to_string());
             p
@@ -492,7 +596,7 @@ fn update(x: &str, m: Mark) -> Result<String, String> {
         match (s.insert, s.rdf_end) {
             (Some(at), _) => edits.push((at..at, add)),
             (None, Some(at)) => edits.push((at..at, format!("<lr:Description xmlns:lr=\"{NS_RDF}\" lr:about=\"\"{add}/>"))),
-            _ => return Err(BAD.into()),
+            _ => return Err(BAD_XMP.into()),
         }
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
@@ -501,15 +605,24 @@ fn update(x: &str, m: Mark) -> Result<String, String> {
         out.replace_range(r, &v);
     }
     // never write what we couldn't read back
-    if parse(&out) == Some(m) { Ok(out) } else { Err(BAD.into()) }
+    let s = scan(&out).ok_or(BAD_XMP)?;
+    let same = |(ns, name, v): &(&str, &str, Option<String>)| {
+        let got = s.found.iter().find(|f| f.ns == *ns && f.name == *name).map(|f| &out[f.value.clone()]);
+        got == v.as_deref()
+    };
+    if values.iter().all(same) { Ok(out) } else { Err(BAD_XMP.into()) }
+}
+
+fn bare() -> String {
+    format!("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"{NS_RDF}\">\n  <rdf:Description rdf:about=\"\"/>\n </rdf:RDF>\n</x:xmpmeta>\n")
 }
 
 fn new_packet(m: Mark) -> String {
-    let bare = format!(
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"{NS_RDF}\">\n  <rdf:Description rdf:about=\"\"/>\n </rdf:RDF>\n</x:xmpmeta>\n"
-    );
-    // attributes go after rdf:about, as Adobe writes them
-    let body = update(&bare, m).expect("own packet");
+    tidy(update(&bare(), m).expect("own packet"))
+}
+
+/// Attributes go after rdf:about, as Adobe writes them.
+fn tidy(body: String) -> String {
     let (about, rest) = (" rdf:about=\"\"", body.replacen(" rdf:about=\"\"", "", 1));
     rest.replacen("<rdf:Description", &format!("<rdf:Description{about}"), 1)
 }
@@ -605,23 +718,20 @@ fn jpeg_packet(path: &Path) -> Option<Vec<u8>> {
     segs.into_iter().find(is_xmp).map(|s| s.data[JPEG_XMP.len()..].to_vec())
 }
 
-fn write_jpeg(path: &Path, m: Mark) -> Result<(), String> {
+/// What takes the place of the XMP data in a file, given the old; `None`
+/// leaves the file alone.
+type NewPacket = Result<Option<String>, String>;
+
+fn change_jpeg(path: &Path, change: impl FnOnce(Option<&str>) -> NewPacket) -> Result<(), String> {
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let segs = jpeg_segments(&mut BufReader::new(&mut f)).ok_or("not a JPEG file")?;
     let old = segs.iter().find(|s| is_xmp(s));
-    let packet = match old {
-        Some(s) => {
-            let text = std::str::from_utf8(&s.data[JPEG_XMP.len()..]).map_err(|_| "the XMP data is not UTF-8")?;
-            let new = update_padded(text, m)?;
-            if new.len() == text.len() {
-                drop(f);
-                return patch(path, s.start + 4 + JPEG_XMP.len() as u64, new.as_bytes());
-            }
-            new
-        }
-        None if m.is_none() => return Ok(()),
-        None => wrap(&new_packet(m)),
-    };
+    let text = old.map(|s| std::str::from_utf8(&s.data[JPEG_XMP.len()..])).transpose().map_err(|_| "the XMP data is not UTF-8")?;
+    let Some(packet) = change(text)? else { return Ok(()) };
+    if let Some(s) = old.filter(|_| text.is_some_and(|t| t.len() == packet.len())) {
+        drop(f);
+        return patch(path, s.start + 4 + JPEG_XMP.len() as u64, packet.as_bytes());
+    }
     let len = packet.len() + JPEG_XMP.len() + 2;
     let len = u16::try_from(len).map_err(|_| "no room for XMP data in this file")?;
     // Files with several pictures (APP2 "MPF") hold offsets counted from
@@ -715,7 +825,7 @@ fn png_packet(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-fn write_png(path: &Path, m: Mark) -> Result<(), String> {
+fn change_png(path: &Path, change: impl FnOnce(Option<&str>) -> NewPacket) -> Result<(), String> {
     const BAD: &str = "not a PNG file";
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if !data.starts_with(PNG_SIG) {
@@ -740,11 +850,8 @@ fn write_png(path: &Path, m: Mark) -> Result<(), String> {
     if after_header == 0 {
         return Err(BAD.into());
     }
-    let (from, to, packet) = match old {
-        Some((a, b, x)) => (a, b, update_padded(x, m)?),
-        None if m.is_none() => return Ok(()),
-        None => (after_header, after_header, wrap(&new_packet(m))),
-    };
+    let Some(packet) = change(old.map(|o| o.2))? else { return Ok(()) };
+    let (from, to) = old.map_or((after_header, after_header), |o| (o.0, o.1));
     let mut chunk = b"iTXt".to_vec();
     chunk.extend_from_slice(PNG_XMP);
     chunk.extend_from_slice(packet.as_bytes());
@@ -767,8 +874,8 @@ fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    const STARS: Mark = Mark { rating: 4, pick: 1 };
-    const REJECT: Mark = Mark { rating: 2, pick: -1 };
+    const STARS: Mark = Mark { rating: 4, pick: 1, edits: false };
+    const REJECT: Mark = Mark { rating: 2, pick: -1, edits: false };
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lumeo-marks-{}", std::process::id()));
@@ -797,7 +904,7 @@ mod tests {
 
     #[test]
     fn edits_only_the_marks() {
-        assert_eq!(parse(LIGHTROOM), Some(Mark { rating: 3, pick: 0 }));
+        assert_eq!(parse(LIGHTROOM), Some(Mark { rating: 3, pick: 0, edits: false }));
         let x = update(LIGHTROOM, REJECT).unwrap();
         assert_eq!(parse(&x), Some(REJECT));
         assert!(x.contains("xmpDM:pick=\"-1\"") && x.contains("xmpDM:good=\"false\""));
@@ -805,10 +912,10 @@ mod tests {
             assert!(x.contains(keep), "{keep}\n{x}");
         }
         // removing the flag: Lightroom leaves pick="0" and no "good"
-        let x = update(&x, Mark { rating: 2, pick: 0 }).unwrap();
+        let x = update(&x, Mark { rating: 2, pick: 0, edits: false }).unwrap();
         assert!(x.contains("xmpDM:pick=\"0\"") && !x.contains(":good"), "{x}");
         // a second change doesn't pile anything up
-        let y = update(&update(&x, STARS).unwrap(), Mark { rating: 2, pick: 0 }).unwrap();
+        let y = update(&update(&x, STARS).unwrap(), Mark { rating: 2, pick: 0, edits: false }).unwrap();
         assert_eq!(x.matches("xmlns:xmpDM").count(), y.matches("xmlns:xmpDM").count());
     }
 
@@ -818,9 +925,9 @@ mod tests {
             format!("<rdf:RDF xmlns:rdf='{NS_RDF}' xmlns:q='{NS_XMP}'><rdf:Description rdf:about=''>{body}</rdf:Description></rdf:RDF>")
         };
         let x = doc("<q:Rating>5</q:Rating>");
-        assert_eq!(parse(&x), Some(Mark { rating: 5, pick: 0 }));
+        assert_eq!(parse(&x), Some(Mark { rating: 5, pick: 0, edits: false }));
         assert_eq!(parse(&update(&x, STARS).unwrap()), Some(STARS));
-        assert_eq!(parse(&doc("<q:Rating>-1</q:Rating>")), Some(Mark { rating: 0, pick: -1 }), "rejected in Bridge");
+        assert_eq!(parse(&doc("<q:Rating>-1</q:Rating>")), Some(Mark { rating: 0, pick: -1, edits: false }), "rejected in Bridge");
         assert_eq!(parse(&update(&doc("<q:Rating/>"), STARS).unwrap()), Some(STARS));
         assert_eq!(parse(&update(&format!("<rdf:RDF xmlns:rdf=\"{NS_RDF}\"></rdf:RDF>"), STARS).unwrap()), Some(STARS));
         assert_eq!(parse(&doc("")), Some(Mark::default()));
@@ -848,7 +955,7 @@ mod tests {
             let len = std::fs::metadata(&p).unwrap().len();
             assert!(len > len0);
             // later changes fit in the padding: the file keeps its size
-            for m in [REJECT, Mark::default(), Mark { rating: 5, pick: 0 }] {
+            for m in [REJECT, Mark::default(), Mark { rating: 5, pick: 0, edits: false }] {
                 write(&p, m).unwrap();
                 assert_eq!(read(&p), m, "{name}");
                 assert_eq!(std::fs::metadata(&p).unwrap().len(), len, "{name}");
@@ -876,6 +983,44 @@ mod tests {
         std::fs::write(sidecar(&raw), "not xml").unwrap();
         assert!(write(&raw, STARS).is_err());
         assert_eq!(std::fs::read_to_string(sidecar(&raw)).unwrap(), "not xml");
+    }
+
+    #[test]
+    fn edits_and_marks_share_a_sidecar() {
+        let raw = tmp("own.NEF");
+        let _ = std::fs::remove_file(sidecar(&raw));
+        write_edits(&raw, None).unwrap();
+        assert!(!sidecar(&raw).exists());
+        write_edits(&raw, Some("1 exposure=0.5")).unwrap();
+        assert_eq!(read(&raw), Mark { edits: true, ..Default::default() });
+        write(&raw, STARS).unwrap();
+        assert_eq!((read(&raw), read_edits(&raw).as_deref()), (Mark { edits: true, ..STARS }, Some("1 exposure=0.5")));
+        let x = std::fs::read_to_string(sidecar(&raw)).unwrap();
+        assert!(x.contains("SidecarForExtension=\"NEF\"") && x.contains("lumeo:Edits=\"1 exposure=0.5\""), "{x}");
+        write_edits(&raw, None).unwrap();
+        assert_eq!((read(&raw), read_edits(&raw)), (STARS, None));
+        // what Lightroom keeps there stays
+        std::fs::write(sidecar(&raw), LIGHTROOM).unwrap();
+        write_edits(&raw, Some("1 rotate=1")).unwrap();
+        let x = std::fs::read_to_string(sidecar(&raw)).unwrap();
+        assert!(x.contains("crs:Exposure2012=\"+0.35\"") && x.contains("xmp:Rating=\"3\""), "{x}");
+        // waiting to be written, but already in force
+        enqueue_edits(&raw, Some("1 fliph".into()));
+        assert_eq!(current_edits(&raw).as_deref(), Some("1 fliph"));
+    }
+
+    #[test]
+    fn a_new_file_gets_the_old_packet() {
+        let (a, b) = (tmp("p1.jpg"), tmp("p2.jpg"));
+        let img = image::RgbImage::new(16, 16);
+        img.save(&a).unwrap();
+        img.save(&b).unwrap();
+        change_jpeg(&a, |_| Ok(Some(wrap(&LIGHTROOM.replace("crs:Exposure2012=\"+0.35\"", "tiff:Orientation=\"6\""))))).unwrap();
+        put_packet(&b, &packet(&a).unwrap()).unwrap();
+        let x = packet(&b).unwrap();
+        assert!(x.contains("tiff:Orientation=\"1\"") && x.contains("ILCE-7M4"), "{x}");
+        assert_eq!(read(&b).rating, 3);
+        assert!(image::open(&b).is_ok());
     }
 
     #[test]

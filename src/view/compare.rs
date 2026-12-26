@@ -48,15 +48,21 @@ pub fn compare_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     let gap = ui.sp(3.0);
     let rects = panes(area, n, aspect, gap);
     let dirty = w.tab().edit.dirty();
+    let edits = !w.tab().edit.active().is_empty() && !w.tab().edit.hold;
     let mut change = None;
+    c.under = None;
     for (i, pane) in rects.into_iter().enumerate() {
         let active = i == c.active;
         // the open photo is shown with its edits
-        let edited = w.tab().image().filter(|_| active && (dirty || w.tab().edit.live_adjust.is_some()));
+        let edited = w.tab().image().filter(|_| active && (edits || w.tab().edit.live_adjust.is_some() || w.tab().edit.live_curve.is_some()));
         let shot = &c.shots[i];
-        let (adj, curve) = if edited.is_some() { w.tab().edit.adjust() } else { Default::default() };
+        let (adj, curve) = match (&edited, &shot.look) {
+            (Some(_), _) => w.tab().edit.adjust(),
+            (None, Some(s)) => (s.adjust, s.curve.clone()),
+            _ => Default::default(),
+        };
         let adj = Some(adj).filter(|a| !a.is_identity());
-        let curve = (edited.is_some() && !crate::edit::curve_is_identity(&curve)).then(|| Arc::new(crate::edit::curve_lut(&curve)));
+        let curve = (!crate::edit::curve_is_identity(&curve)).then(|| Arc::new(crate::edit::curve_lut(&curve)));
         let shown: Option<(Arc<GpuImage>, Vec2, bool)> = match (edited, &shot.image) {
             (Some(img), _) if img.gpu.is_some() => {
                 let d = &img.display;
@@ -95,6 +101,9 @@ pub fn compare_view(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
                 c.zoom_at(to, m, *size, pane);
             } else if resp.dragging && !resp.pressed && c.zoom > 1.001 {
                 c.pan(resp.drag_delta, *size, pane);
+            }
+            if resp.hovered {
+                c.under = Some((*size, pane));
             }
             if resp.hovered && c.zoom > 1.001 {
                 ui.st.cursor = if resp.dragging { CursorIcon::Grabbing } else { CursorIcon::Grab };
@@ -177,8 +186,10 @@ pub fn scale(w: &Win) -> Option<f32> {
 }
 
 pub fn zoom_command(w: &mut Win, cmd: Command) {
+    let m = w.input.mouse;
     let Some(c) = &mut w.compare else { return };
-    let Some((size, pane)) = c.last else { return };
+    let under = c.under.filter(|u| cmd == Command::Loupe && u.1.contains(m));
+    let Some((size, pane)) = under.or(c.last) else { return };
     let full = c.actual_size(size, pane);
     let to = match cmd {
         Command::ZoomIn => c.zoom * 1.25,
@@ -191,6 +202,6 @@ pub fn zoom_command(w: &mut Win, cmd: Command) {
         _ if c.zoom <= 1.001 => full,
         _ => 1.0,
     };
-    c.zoom_at(to, pane.center(), size, pane);
+    c.zoom_at(to, if under.is_some() { m } else { pane.center() }, size, pane);
     w.request_redraw();
 }

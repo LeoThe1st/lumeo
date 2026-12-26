@@ -61,6 +61,7 @@ commands! {
     Zoom100 = "view.zoom100", Always, ["Alt+3", "Ctrl+1"];
     Zoom200 = "view.zoom200", Always, ["Alt+4"];
     FitWindow = "view.fitWindow", Always, ["Alt+5"];
+    Loupe = "view.loupe", Image, ["Z"];
     Fullscreen = "view.fullscreen", Always, ["F11"];
     ToggleFilmstrip = "view.filmstrip", Always, ["F"];
     Gallery = "view.gallery", Always, ["Ctrl+E"];
@@ -92,6 +93,9 @@ commands! {
     FlipV = "edit.flipV", Image, ["V"];
     Resize = "edit.resize", Image, ["Ctrl+R"];
     Adjust = "edit.adjust", Image, ["A"];
+    CopyAdjust = "edit.copyAdjust", Image, ["Ctrl+Alt+C"];
+    PasteAdjust = "edit.pasteAdjust", Image, ["Ctrl+Alt+V"];
+    ResetAdjust = "edit.resetAdjust", Image, [];
     CropMode = "edit.cropMode", Image, ["C"];
     Rate1 = "mark.rate1", Image, ["1"];
     Rate2 = "mark.rate2", Image, ["2"];
@@ -162,7 +166,7 @@ impl Command {
         use Command::*;
         matches!(
             self,
-            Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | RateNone | Pick | Reject | Unflag | Filter | Compare | SelectAll | Delete | DeleteRejected | CopyTo | MoveTo | Rename | Export
+            Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | RateNone | Pick | Reject | Unflag | Filter | Compare | SelectAll | Delete | DeleteRejected | CopyTo | MoveTo | Rename | Export | CopyAdjust | PasteAdjust | ResetAdjust
         )
     }
 }

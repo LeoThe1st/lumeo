@@ -3,7 +3,9 @@
 //! the `.xmp` next to them; these always go together. Nothing is overwritten.
 
 use crate::edit::{EditOp, SaveJob};
+use crate::gfx::Adjust;
 use crate::media::decode::Stage;
+use crate::media::develop;
 use crate::media::marks::{self, Mark, sidecar};
 use crate::media::{MediaKind, ext_of, kind_of};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +34,8 @@ pub enum What {
     Move,
     Rename,
     Export,
+    /// Tone and colour written into files.
+    Adjust,
 }
 
 /// How a job went.
@@ -43,6 +47,8 @@ pub struct Report {
     pub gone: Vec<(PathBuf, Option<PathBuf>)>,
     /// Media files that appeared next to the old ones.
     pub copies: Vec<(PathBuf, PathBuf)>,
+    /// Media files with new contents.
+    pub changed: Vec<PathBuf>,
     pub failed: Vec<(PathBuf, String)>,
     /// How many got a number because the name was taken.
     pub numbered: usize,
@@ -499,16 +505,75 @@ pub fn export_jpeg(set: &JpegSet, step: &(dyn Fn(usize) -> bool + Sync)) -> Repo
 fn export_one(src: &Path, dst: &Path, mark: Mark, set: &JpegSet) -> Result<(), String> {
     let mut img = crate::media::decode::decode(src, Stage::Full)?;
     img.frames.truncate(1);
+    let look = develop::read(src).unwrap_or_default();
+    let ops = look.ops_for((img.width, img.height));
+    if !ops.is_empty() {
+        img = crate::edit::apply_ops(&img, &ops)?;
+    }
     if let Some((w, h)) = fit_side(img.width, img.height, set.side) {
         img = crate::edit::apply_ops(&img, &[EditOp::Resize { w, h }])?;
     }
     let info = img.info.clone();
-    let curve = crate::edit::IDENTITY_CURVE.to_vec();
-    crate::edit::save_image(SaveJob { image: img.into(), adjust: Default::default(), curve, info, quality: set.quality, path: dst.into() })?;
+    crate::edit::save_image(SaveJob { image: img.into(), adjust: look.adjust, curve: look.curve, info, quality: set.quality, path: dst.into() })?;
     if !mark.is_none() {
         if let Err(e) = marks::write(dst, mark) {
             log::warn!("rating {}: {e}", dst.display());
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- tone and colour
+
+/// Write tone and colour into photos that can't keep them aside. The files as
+/// they were go to the trash.
+pub fn adjust(photos: &[Photo], a: &Adjust, curve: &[(f32, f32)], quality: u8, step: Step) -> Report {
+    adjust_with(photos, a, curve, quality, step, &crate::platform::move_to_trash)
+}
+
+fn adjust_with(photos: &[Photo], a: &Adjust, curve: &[(f32, f32)], quality: u8, step: Step, bin: &dyn Fn(&Path) -> Result<(), String>) -> Report {
+    let mut out = Report::default();
+    for (i, p) in photos.iter().enumerate() {
+        if !step(i) {
+            break;
+        }
+        let one = std::panic::AssertUnwindSafe(|| adjust_one(&p.path, a, curve, quality, bin));
+        match std::panic::catch_unwind(one).unwrap_or_else(|_| Err("damaged file".into())) {
+            Ok(()) => {
+                out.photos += 1;
+                out.changed.push(p.path.clone());
+            }
+            Err(e) => out.failed.push((p.path.clone(), e)),
+        }
+    }
+    out
+}
+
+fn adjust_one(path: &Path, a: &Adjust, curve: &[(f32, f32)], quality: u8, bin: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
+    let ext = ext_of(path);
+    // an icon would lose its larger sizes
+    if !crate::edit::can_write(&ext) || ext == "ico" {
+        return Err(crate::i18n::tf("adjust.format", &[&ext]));
+    }
+    let img = crate::media::decode::decode(path, Stage::Full)?;
+    let info = img.info.clone();
+    let xmp = marks::packet(path);
+    let data = crate::edit::encode_image(SaveJob { image: img.into(), adjust: *a, curve: curve.to_vec(), info, quality, path: path.into() })?;
+    let tmp = path.with_file_name(format!(".{}.lumeo-tmp", crate::media::folder::file_name(path)));
+    let put = || -> Result<(), String> {
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        bin(path)?;
+        rename_new(&tmp, path).map_err(|e| e.to_string())
+    };
+    if let Err(e) = put() {
+        // with the old file in the trash the new one is all there is
+        if exists(path) {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return Err(e);
+    }
+    if let Some(Err(e)) = xmp.map(|x| marks::put_packet(path, &x)) {
+        log::warn!("XMP of {}: {e}", path.display());
     }
     Ok(())
 }
@@ -581,6 +646,27 @@ mod tests {
         let r = std::thread::spawn(move || trash(&list, &mut go)).join().unwrap();
         assert_eq!((r.photos, r.failed.len()), (1, 0), "{:?}", r.failed);
         assert_eq!(d.list(""), ["b.jpg"]);
+    }
+
+    #[test]
+    fn adjusting_keeps_the_old_file_in_the_trash() {
+        let d = Dir::new("adjust");
+        d.put(&["b.heic", "bin/x"]);
+        image::RgbImage::from_pixel(32, 32, image::Rgb([60, 60, 60])).save(d.0.join("a.jpg")).unwrap();
+        marks::write(&d.0.join("a.jpg"), Mark { rating: 4, pick: 1, edits: false }).unwrap();
+        let old = std::fs::read(d.0.join("a.jpg")).unwrap();
+        let bin = |p: &Path| std::fs::rename(p, d.0.join("bin").join(p.file_name().unwrap())).map_err(|e| e.to_string());
+        let (a, curve) = (Adjust { exposure: 1.0, ..Default::default() }, crate::edit::IDENTITY_CURVE);
+        let list = [d.photo("a.jpg", None), d.photo("b.heic", None)];
+        let r = adjust_with(&list, &a, &curve, 90, &mut go, &bin);
+        assert_eq!((r.photos, r.failed.len(), &r.changed[..]), (1, 1, &[d.0.join("a.jpg")][..]));
+        assert_eq!(std::fs::read(d.0.join("bin/a.jpg")).unwrap(), old);
+        assert!(image::open(d.0.join("a.jpg")).unwrap().to_rgb8().get_pixel(9, 9).0[0] > 75);
+        assert_eq!(marks::read(&d.0.join("a.jpg")).rating, 4);
+        // no trash, no change
+        let r = adjust_with(&list[..1], &a, &curve, 90, &mut go, &|_| Err("no".into()));
+        assert_eq!((r.photos, r.failed.len()), (0, 1));
+        assert_eq!(d.list(""), ["a.jpg", "b.heic"]);
     }
 
     #[test]
@@ -692,7 +778,7 @@ mod tests {
         let img = image::RgbaImage::from_fn(300, 200, |x, _| if x < 150 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) });
         img.save(d.0.join("a.png")).unwrap();
         d.put(&["broken.jpg", "out/a.jpg"]);
-        let photos = vec![(d.0.join("a.png"), Mark { rating: 4, pick: 1 }), (d.0.join("broken.jpg"), Mark::default())];
+        let photos = vec![(d.0.join("a.png"), Mark { rating: 4, pick: 1, edits: false }), (d.0.join("broken.jpg"), Mark::default())];
         let set = JpegSet { photos, dir: d.0.join("out"), quality: 90, side: Some(150) };
         let r = export_jpeg(&set, &|_| true);
         assert_eq!((r.photos, r.numbered, r.failed.len()), (1, 1, 1));
@@ -701,7 +787,7 @@ mod tests {
         let px = image::open(&made).unwrap().into_rgb8();
         assert_eq!(px.dimensions(), (150, 100));
         assert!(px.get_pixel(140, 50).0.iter().all(|c| *c > 240), "transparent parts turn white");
-        assert_eq!(marks::read(&made), Mark { rating: 4, pick: 1 });
+        assert_eq!(marks::read(&made), Mark { rating: 4, pick: 1, edits: false });
         assert_eq!(fit_side(6000, 4000, Some(2048)), Some((2048, 1365)));
         assert_eq!(fit_side(800, 600, Some(2048)), None);
         assert_eq!(export_jpeg(&set, &|_| false).photos, 0);

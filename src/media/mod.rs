@@ -1,6 +1,7 @@
 //! Media types, decoding and background loading.
 
 pub mod decode;
+pub mod develop;
 pub mod folder;
 pub mod histogram;
 pub mod loader;

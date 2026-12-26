@@ -7,6 +7,7 @@ mod batch;
 mod color;
 mod commands;
 mod config;
+mod corrections;
 mod edit;
 mod exec;
 mod files;
@@ -115,7 +116,7 @@ fn main() {
     startup_mark("config");
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run_app(&mut app)));
     // ratings still waiting to be written
-    media::marks::flush(|_, _| {});
+    media::marks::flush(|_, _, _| {});
     match run {
         Ok(Ok(())) => {
             if let Some(version) = app.updates.ready() {

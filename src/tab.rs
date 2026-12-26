@@ -195,6 +195,14 @@ pub struct Tab {
     pub raw_full_requested: bool,
     /// The file changed on disk: show the next decode in place of this one.
     pub reload: bool,
+    /// The develop of a RAW file is on its way to the screen in another size
+    /// than the preview.
+    pub resized: bool,
+    /// Checking focus: the spot in shares of the photo, and the zoom. Both stay
+    /// when going to other photos.
+    pub loupe: Option<(Vec2, f32)>,
+    /// The photo that was opened is not shown at that spot yet.
+    pub loupe_due: bool,
 }
 
 impl Tab {
@@ -215,6 +223,9 @@ impl Tab {
             reading_scroll: 0.0,
             raw_full_requested: false,
             reload: false,
+            resized: false,
+            loupe: None,
+            loupe_due: false,
         }
     }
 
@@ -277,6 +288,54 @@ impl Tab {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// The path of the RAW file shown here.
+    pub fn is_raw(&self) -> bool {
+        self.kind == Some(MediaKind::Raw)
+    }
+
+    /// The same picture is shown in another size: stay where we are.
+    pub fn rescale_view(&mut self, old: (u32, u32), new: (u32, u32)) {
+        if old == new || old.0 == 0 || old.1 == 0 {
+            return;
+        }
+        let k = vec2(new.0 as f32 / old.0 as f32, new.1 as f32 / old.1 as f32);
+        self.view.center = vec2(self.view.center.x * k.x, self.view.center.y * k.y);
+        if self.loupe.is_none() {
+            self.view.zoom /= k.x;
+        }
+        if let Some(s) = &mut self.edit.selection {
+            *s = Rect::new(s.x0 * k.x, s.y0 * k.y, s.x1 * k.x, s.y1 * k.y);
+        }
+    }
+
+    /// Before the photo is drawn: go to the spot that is being checked.
+    pub fn follow_loupe(&mut self, w: f32, h: f32) {
+        if !std::mem::take(&mut self.loupe_due) {
+            return;
+        }
+        if let Some((spot, zoom)) = self.loupe {
+            self.view = ViewState { fit: false, zoom, center: vec2(spot.x * w, spot.y * h) };
+        }
+    }
+
+    /// After it: remember where the user went.
+    pub fn track_loupe(&mut self, w: f32, h: f32, vp: Rect) {
+        let v = self.view;
+        let Some((spot, zoom)) = &mut self.loupe else { return };
+        if v.fit {
+            self.loupe = None;
+            return;
+        }
+        *zoom = v.zoom;
+        // a photo that fits is centred, which says nothing about the spot
+        if w * v.zoom > vp.w() + 0.5 {
+            spot.x = v.center.x / w;
+        }
+        if h * v.zoom > vp.h() + 0.5 {
+            spot.y = v.center.y / h;
         }
     }
 
