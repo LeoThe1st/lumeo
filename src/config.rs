@@ -93,11 +93,13 @@ pub struct Config {
     pub video_gpu: bool,
     /// Takes effect at the next start.
     pub gpu: GpuPref,
-    /// Look for a new version once a day.
+    /// Look for a new version at the start and once a day.
     pub check_updates: bool,
     /// When that was last done (seconds since 1970).
     pub update_checked: u64,
-    /// The version whose notice was closed.
+    /// The newer version that was found then.
+    pub update_found: Option<crate::update::Release>,
+    /// The version not to tell about.
     pub update_skipped: String,
     /// Go to the next photo after rating or flagging one.
     pub mark_advance: bool,
@@ -143,6 +145,7 @@ impl Default for Config {
             gpu: GpuPref::Auto,
             check_updates: true,
             update_checked: 0,
+            update_found: None,
             update_skipped: String::new(),
             mark_advance: false,
             export_quality: 90,

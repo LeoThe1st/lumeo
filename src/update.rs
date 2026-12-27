@@ -15,8 +15,10 @@ const REPO: &str = "https://github.com/LeoThe1st/lumeo/";
 const LATEST: &str = "https://api.github.com/repos/LeoThe1st/lumeo/releases/latest";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DAY: u64 = 24 * 60 * 60;
+/// Opening one photo after another starts the program again and again.
+const PAUSE: u64 = 5 * 60;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Release {
     pub version: String,
     pub page: String,
@@ -43,8 +45,8 @@ pub struct Updates {
     pub status: Status,
     /// Show the notice about the new version.
     pub notice: bool,
-    /// When to think about checking next.
-    next: Instant,
+    /// When to think about checking next; nothing before the first time.
+    next: Option<Instant>,
     cancel: Arc<AtomicBool>,
     /// Installing failed: leave it to the browser.
     by_hand: bool,
@@ -56,8 +58,7 @@ pub struct Updates {
 
 impl Default for Updates {
     fn default() -> Self {
-        // not while the program is busy starting
-        Updates { status: Status::Unknown, notice: false, next: Instant::now() + Duration::from_secs(5), cancel: Default::default(), by_hand: false, installed: false, asked: false }
+        Updates { status: Status::Unknown, notice: false, next: None, cancel: Default::default(), by_hand: false, installed: false, asked: false }
     }
 }
 
@@ -102,6 +103,17 @@ fn newer(json: &[u8], current: &str, homes: &[&str]) -> Result<Option<Release>, 
     Ok(Some(Release { version: tag.trim_start_matches('v').to_string(), page, archive, size, sha256 }))
 }
 
+/// A release found earlier, if it is still news: the program may have been
+/// updated since, and the file it was kept in may say anything.
+fn still_newer(r: &Release, current: &str, homes: &[&str]) -> bool {
+    parse_version(&r.version) > parse_version(current) && [&r.page, &r.archive].iter().all(|u| homes.iter().any(|h| u.starts_with(h)))
+}
+
+/// Is it time to ask again? A clock that was set back must not stop that.
+fn due(now: u64, checked: u64, starting: bool) -> bool {
+    now.abs_diff(checked) >= if starting { PAUSE } else { DAY }
+}
+
 /// Ask GitHub. Takes a while, not for the UI thread.
 pub fn check() -> Result<Option<Release>, String> {
     // for tests: another server, which then also has the archive
@@ -136,7 +148,10 @@ impl App {
             self.updates.notice |= asked;
             return;
         }
-        self.updates.status = Status::Checking;
+        // what is known stays on screen while looking for something newer
+        if asked || !matches!(self.updates.status, Status::Found(_)) {
+            self.updates.status = Status::Checking;
+        }
         let (tx, waker) = self.sh().loader.sender();
         // a thread of its own: a dead network must not hold up anything else
         std::thread::spawn(move || {
@@ -145,26 +160,57 @@ impl App {
         });
     }
 
-    /// Check once a day if that is allowed. Returns when to call this again.
+    /// Check at the start and then once a day if that is allowed. Returns when
+    /// to call this again.
     pub fn auto_check_updates(&mut self) -> Option<Instant> {
         if !self.config.check_updates || !self.first_frame_done {
             return None;
         }
-        if Instant::now() >= self.updates.next {
-            self.updates.next = Instant::now() + Duration::from_secs(60 * 60);
-            // a clock that was set back must not stop the checks
-            if now_secs().abs_diff(self.config.update_checked) >= DAY {
+        let starting = self.updates.next.is_none();
+        if self.updates.next.is_none_or(|t| Instant::now() >= t) {
+            self.updates.next = Some(Instant::now() + Duration::from_secs(60 * 60));
+            if starting && self.updates.status == Status::Unknown {
+                self.recall_update();
+            }
+            if due(now_secs(), self.config.update_checked, starting) {
                 self.check_updates(false);
             }
         }
-        Some(self.updates.next)
+        self.updates.next
+    }
+
+    /// Tell about the version found the last time, without waiting for GitHub.
+    fn recall_update(&mut self) {
+        let Some(r) = self.config.update_found.clone() else { return };
+        let test = std::env::var("LUMEO_UPDATE_URL").ok();
+        let home = test.as_deref().and_then(|u| u.rsplit_once('/')).map_or(REPO, |(h, _)| h);
+        if !still_newer(&r, VERSION, &[REPO, home]) {
+            self.config.update_found = None;
+            self.mark_config();
+            return;
+        }
+        self.updates.notice = self.config.update_skipped != r.version;
+        self.updates.status = Status::Found(r);
+        for w in self.windows.values_mut() {
+            w.request_redraw();
+        }
     }
 
     pub fn update_checked(&mut self, result: Result<Option<Release>, String>) {
         let asked = std::mem::take(&mut self.updates.asked);
-        if result.is_ok() {
+        if let Ok(found) = &result {
             self.config.update_checked = now_secs();
+            self.config.update_found = found.clone();
             self.mark_config();
+        }
+        let known = match &self.updates.status {
+            // under way since: not to be disturbed
+            Status::Loading(..) | Status::Ready(_) => return,
+            Status::Found(r) => Some(r.version.clone()),
+            _ => None,
+        };
+        if !asked && known.is_some() && result.is_err() {
+            return;
         }
         let mut say = None;
         self.updates.status = match result {
@@ -175,7 +221,10 @@ impl App {
             }
             Ok(Some(r)) => {
                 log::info!("version {} is available", r.version);
-                self.updates.notice = asked || self.config.update_skipped != r.version;
+                // the notice may have been closed while this was on its way
+                if asked || known.as_ref() != Some(&r.version) {
+                    self.updates.notice = asked || self.config.update_skipped != r.version;
+                }
                 Status::Found(r)
             }
             Err(e) => {
@@ -303,9 +352,16 @@ impl App {
         }
     }
 
+    pub fn close_notice(&mut self) {
+        self.updates.notice = false;
+        for w in self.windows.values_mut() {
+            w.request_redraw();
+        }
+    }
+
     /// Don't mention this version again until the user asks.
     pub fn skip_update(&mut self) {
-        self.updates.notice = false;
+        self.close_notice();
         if let Status::Found(r) = &self.updates.status {
             self.config.update_skipped = r.version.clone();
             self.mark_config();
@@ -346,5 +402,26 @@ mod tests {
         assert!(newer(b"<html>", "0.9.1", &[REPO]).is_err());
         assert!(newer(b"{\"message\":\"Not Found\"}", "0.9.1", &[REPO]).is_err());
         assert!(parse_version(VERSION).is_some());
+    }
+
+    #[test]
+    fn remembers_a_release_until_it_is_old() {
+        let zip = "lumeo-v0.10.0-windows-x64.zip";
+        let r = newer(&answer("v0.10.0", zip, REPO), "0.9.1", &[REPO]).unwrap().unwrap();
+        assert!(still_newer(&r, "0.9.1", &[REPO]));
+        assert!(!still_newer(&r, "0.10.0", &[REPO]));
+        assert!(!still_newer(&r, "0.11.0", &[REPO]));
+        assert!(!still_newer(&Release { archive: "https://example.com/a.zip".into(), ..r.clone() }, "0.9.1", &[REPO]));
+        assert!(!still_newer(&Release { version: "?".into(), ..r }, "0.9.1", &[REPO]));
+    }
+
+    #[test]
+    fn asks_at_every_start_but_not_too_often() {
+        let now = 1_800_000_000;
+        assert!(due(now, 0, true) && due(now, 0, false));
+        assert!(due(now, now - 3600, true) && !due(now, now - 3600, false));
+        assert!(!due(now, now - 60, true));
+        assert!(due(now, now - DAY, false));
+        assert!(due(now, now + DAY, true));
     }
 }

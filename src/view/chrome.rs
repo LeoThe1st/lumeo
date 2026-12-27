@@ -246,7 +246,7 @@ pub fn title_bar(ui: &mut Ui, cx: &mut Cx, w: &mut Win, r: Rect) {
     // new tab button
     let px = (tabs_r.x0 + tab_w * n as f32).min(tabs_r.x1 - plus_w);
     let pr = Rect::from_xywh(px + ui.sp(2.0), r.center().y - plus_w / 2.0, plus_w, plus_w);
-    let rp = ui.icon_button(pr, id("tab.new"), Icon::Plus, t("tip.newTab"));
+    let rp = ui.icon_button(pr, id("tab.new"), Icon::Plus, &cx.tip(t("tip.newTab"), Command::OpenFile));
     if rp.clicked {
         cx.run(|app, wid| {
             if let Some(w) = app.windows.get_mut(&wid) {
@@ -655,8 +655,10 @@ pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
     let text = ui.layout(&t(text).replace("{}", &rel.version), ui.font(13.5).bold());
     let mut width = |s: &str| ui.layout(s, ui.font(13.0)).w + ui.sp(26.0);
     let (w1, w2) = (width(first), second.map_or(0.0, &mut width));
+    let skip = matches!(cx.updates.status, Status::Found(_)).then(|| t("update.skip"));
+    let ws = skip.map_or(0.0, |s| ui.layout(s, ui.font(13.0)).w + ui.sp(26.0 + 8.0));
     let x = ui.sp(26.0);
-    let wdt = (text.w + x + ui.sp(8.0)).max(w1 + w2 + ui.sp(8.0)).max(ui.sp(230.0)) + pad * 2.0;
+    let wdt = (text.w + x + ui.sp(8.0)).max(w1 + ws + w2 + ui.sp(8.0)).max(ui.sp(230.0)) + pad * 2.0;
     let h = ui.sp(92.0);
     if area.w() < wdt + pad * 2.0 || area.h() < h + pad * 2.0 {
         return;
@@ -668,9 +670,17 @@ pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
     ui.dl.text_layout(&text, vec2(r.x0 + pad, r.y0 + pad), th.text);
     let (bh, y) = (ui.sp(30.0), r.y1 - pad - ui.sp(30.0));
     let b2 = Rect::from_xywh(r.x1 - pad - w2, y, w2, bh);
-    let b1 = Rect::from_xywh(if second.is_some() { b2.x0 - ui.sp(8.0) } else { r.x1 - pad } - w1, y, w1, bh);
+    let b1 = Rect::from_xywh(if second.is_some() { b2.x0 - ui.sp(8.0) } else { r.x1 - pad } - ws - w1, y, w1, bh);
     let clicked1 = ui.button(b1, id("update.first"), first, false).clicked;
     let clicked2 = second.is_some_and(|s| ui.button(b2, id("update.second"), s, true).clicked);
+    if let Some(s) = skip {
+        let b = Rect::from_xywh(b1.x1 + ui.sp(8.0), y, ws - ui.sp(8.0), bh);
+        let resp = ui.button(b, id("update.skip"), s, false);
+        ui.tooltip(&resp, t("update.skipTip"));
+        if resp.clicked {
+            cx.run(|app, _| app.skip_update());
+        }
+    }
     if let Some(p) = progress {
         let bar = Rect::new(r.x0 + pad, b1.center().y - ui.sp(2.0), b1.x0 - pad, b1.center().y + ui.sp(2.0));
         ui.dl.rect(bar, th.border, ui.sp(2.0));
@@ -679,8 +689,8 @@ pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
     match &cx.updates.status {
         Status::Found(_) => {
             let c = Rect::from_xywh(r.x1 - x - ui.sp(8.0), r.y0 + ui.sp(9.0), x, x);
-            if ui.icon_button(c, id("update.skip"), Icon::Close, t("update.skip")).clicked {
-                cx.run(|app, _| app.skip_update());
+            if ui.icon_button(c, id("update.close"), Icon::Close, t("update.notNow")).clicked {
+                cx.run(|app, _| app.close_notice());
             }
             if clicked1 {
                 crate::platform::open_url(&rel.page);
@@ -693,7 +703,7 @@ pub fn update_notice(ui: &mut Ui, cx: &mut Cx, area: Rect) {
         Status::Ready(_) => {
             if clicked1 {
                 // it is installed when the program ends
-                cx.run(|app, _| app.updates.notice = false);
+                cx.run(|app, _| app.close_notice());
             }
             if clicked2 {
                 cx.run(|app, wid| app.restart_asking(wid));
